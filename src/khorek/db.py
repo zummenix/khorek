@@ -21,56 +21,6 @@ from typing import Any
 
 SCHEMA_VERSION = "2"
 
-# Schema versions below ``SCHEMA_VERSION`` that we know how to migrate from.
-# Every version in this tuple can reach ``SCHEMA_VERSION`` by applying
-# the migrations in :meth:`Database._migrate` in order.
-_KNOWN_OLDER_VERSIONS = (1,)
-
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS meta (
-  key TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-);
-
--- One row per explored (aspect, file) pair. Written after every explore.
--- The pair's ``sha256`` is the single version token for its open issues: an
--- issue is stale iff the file no longer matches this row's sha (or the row is
--- missing).  See the fix workflow for the full rule.
-CREATE TABLE IF NOT EXISTS file_aspect_state (
-  aspect_id TEXT NOT NULL,
-  path      TEXT NOT NULL,
-  sha256    TEXT NOT NULL,
-  outcome   TEXT NOT NULL CHECK (outcome IN ('clean', 'issues', 'truncated')),
-  updated_at TEXT NOT NULL,
-  PRIMARY KEY (aspect_id, path)
-);
-
--- A row exists iff the issue is open.  There is no per-issue hash: the owning
--- (aspect, path) state row's sha256 is the version token.
-CREATE TABLE IF NOT EXISTS issues (
-  id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  aspect_id   TEXT NOT NULL,
-  path        TEXT NOT NULL,
-  description TEXT NOT NULL,          -- free form, what is wrong
-  line_start  INTEGER NOT NULL,       -- 1-based line number (clamped upstream)
-  line_end    INTEGER NOT NULL,
-  severity    TEXT NOT NULL CHECK (severity IN ('low', 'medium', 'high')),
-  retry_count INTEGER NOT NULL DEFAULT 0,
-  last_error  TEXT,
-  created_at  TEXT NOT NULL,
-  updated_at  TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_issues_aspect_path ON issues (aspect_id, path);
-CREATE INDEX IF NOT EXISTS idx_issues_path ON issues (path);
-CREATE INDEX IF NOT EXISTS idx_state_path ON file_aspect_state (path);
-"""
-
-_STATE_OUTCOMES = frozenset({"clean", "issues", "truncated"})
-_SEVERITIES = frozenset({"low", "medium", "high"})
-
-_SLUG_READABLE_LIMIT = 120
-
 
 class DatabaseError(Exception):
     """Fatal database problem (wrong project root, schema mismatch, I/O)."""
@@ -107,21 +57,6 @@ class Issue:
 def utc_now() -> str:
     """Return the current UTC time as an ISO-8601 string."""
     return datetime.now(UTC).isoformat(timespec="seconds")
-
-
-def _canonical(path: Path) -> Path:
-    """Canonical absolute path (symlinks resolved, path need not exist)."""
-    return Path(os.path.realpath(path))
-
-
-def _slug_readable(real_path: str) -> str:
-    readable = re.sub(r"[^A-Za-z0-9._-]+", "-", real_path.strip("/"))
-    readable = readable.strip("-._")
-    if not readable:
-        readable = "project"
-    if len(readable) > _SLUG_READABLE_LIMIT:
-        readable = readable[-_SLUG_READABLE_LIMIT:].lstrip("-._") or "project"
-    return readable
 
 
 def default_db_path(project_root: Path, home: Path | None = None) -> Path:
@@ -568,6 +503,72 @@ class Database:
             issues_removed = self.connection.execute(issue_sql, ids).rowcount
             state_removed = self.connection.execute(state_sql, ids).rowcount
         return int(issues_removed + state_removed)
+
+
+# Schema versions below ``SCHEMA_VERSION`` that we know how to migrate from.
+# Every version in this tuple can reach ``SCHEMA_VERSION`` by applying
+# the migrations in :meth:`Database._migrate` in order.
+_KNOWN_OLDER_VERSIONS = (1,)
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+-- One row per explored (aspect, file) pair. Written after every explore.
+-- The pair's ``sha256`` is the single version token for its open issues: an
+-- issue is stale iff the file no longer matches this row's sha (or the row is
+-- missing).  See the fix workflow for the full rule.
+CREATE TABLE IF NOT EXISTS file_aspect_state (
+  aspect_id TEXT NOT NULL,
+  path      TEXT NOT NULL,
+  sha256    TEXT NOT NULL,
+  outcome   TEXT NOT NULL CHECK (outcome IN ('clean', 'issues', 'truncated')),
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (aspect_id, path)
+);
+
+-- A row exists iff the issue is open.  There is no per-issue hash: the owning
+-- (aspect, path) state row's sha256 is the version token.
+CREATE TABLE IF NOT EXISTS issues (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  aspect_id   TEXT NOT NULL,
+  path        TEXT NOT NULL,
+  description TEXT NOT NULL,          -- free form, what is wrong
+  line_start  INTEGER NOT NULL,       -- 1-based line number (clamped upstream)
+  line_end    INTEGER NOT NULL,
+  severity    TEXT NOT NULL CHECK (severity IN ('low', 'medium', 'high')),
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  last_error  TEXT,
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_issues_aspect_path ON issues (aspect_id, path);
+CREATE INDEX IF NOT EXISTS idx_issues_path ON issues (path);
+CREATE INDEX IF NOT EXISTS idx_state_path ON file_aspect_state (path);
+"""
+
+_STATE_OUTCOMES = frozenset({"clean", "issues", "truncated"})
+_SEVERITIES = frozenset({"low", "medium", "high"})
+
+_SLUG_READABLE_LIMIT = 120
+
+
+def _canonical(path: Path) -> Path:
+    """Canonical absolute path (symlinks resolved, path need not exist)."""
+    return Path(os.path.realpath(path))
+
+
+def _slug_readable(real_path: str) -> str:
+    readable = re.sub(r"[^A-Za-z0-9._-]+", "-", real_path.strip("/"))
+    readable = readable.strip("-._")
+    if not readable:
+        readable = "project"
+    if len(readable) > _SLUG_READABLE_LIMIT:
+        readable = readable[-_SLUG_READABLE_LIMIT:].lstrip("-._") or "project"
+    return readable
 
 
 def _like_escape(value: str) -> str:

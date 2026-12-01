@@ -46,6 +46,44 @@ class ExplorerAgent:
         return result.text
 
 
+def ask_explorer_tool(
+    explorer: ExplorerAgent, max_handoffs: int, max_tool_output_bytes: int
+) -> Tool:
+    """Create the ``ask_explorer`` tool with a per-aspect-run hand-off budget."""
+    handoffs = 0
+
+    def handler(arguments: dict[str, Any]) -> dict[str, Any]:
+        nonlocal handoffs
+        question = arguments.get("question")
+        if not isinstance(question, str) or not question.strip():
+            raise ToolValidationError("argument 'question' must be a non-empty string")
+        if handoffs >= max_handoffs:
+            return _handoff_limit_result(max_handoffs, max_tool_output_bytes)
+        handoffs += 1
+        return _fit_answer(explorer.ask(question), max_tool_output_bytes)
+
+    return Tool(
+        name="ask_explorer",
+        description=(
+            "Ask the read-only explorer sub-agent a focused question about the "
+            "project (for example where a function is defined or used). "
+            f"Limited to {max_handoffs} hand-offs per aspect run."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "question": {
+                    "type": "string",
+                    "description": "A focused question about the project.",
+                }
+            },
+            "required": ["question"],
+            "additionalProperties": False,
+        },
+        handler=handler,
+    )
+
+
 def _fit_answer(answer: str, max_bytes: int) -> dict[str, Any]:
     """Fit the whole ``ask_explorer`` result, JSON wrapper included, to *max_bytes*.
 
@@ -90,44 +128,6 @@ def _handoff_limit_result(max_handoffs: int, max_bytes: int) -> dict[str, Any]:
             {"truncated": True},
         ],
         max_bytes,
-    )
-
-
-def ask_explorer_tool(
-    explorer: ExplorerAgent, max_handoffs: int, max_tool_output_bytes: int
-) -> Tool:
-    """Create the ``ask_explorer`` tool with a per-aspect-run hand-off budget."""
-    handoffs = 0
-
-    def handler(arguments: dict[str, Any]) -> dict[str, Any]:
-        nonlocal handoffs
-        question = arguments.get("question")
-        if not isinstance(question, str) or not question.strip():
-            raise ToolValidationError("argument 'question' must be a non-empty string")
-        if handoffs >= max_handoffs:
-            return _handoff_limit_result(max_handoffs, max_tool_output_bytes)
-        handoffs += 1
-        return _fit_answer(explorer.ask(question), max_tool_output_bytes)
-
-    return Tool(
-        name="ask_explorer",
-        description=(
-            "Ask the read-only explorer sub-agent a focused question about the "
-            "project (for example where a function is defined or used). "
-            f"Limited to {max_handoffs} hand-offs per aspect run."
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "question": {
-                    "type": "string",
-                    "description": "A focused question about the project.",
-                }
-            },
-            "required": ["question"],
-            "additionalProperties": False,
-        },
-        handler=handler,
     )
 
 

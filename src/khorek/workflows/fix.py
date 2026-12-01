@@ -44,8 +44,6 @@ from khorek.verify import Failure, run_commands
 from khorek.workflows.revalidation import Revalidator
 
 MAX_LAST_ERROR_CHARS = 2000
-_SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
-_UNKNOWN_SEVERITY_RANK = len(_SEVERITY_RANK)
 
 
 def build_queue(
@@ -124,6 +122,49 @@ class FixState:
     review_approved: bool = False
     review_summary: str = ""
     review_error: str | None = None
+
+
+def run_fix(
+    app: AppContext,
+    limit: int = 0,
+    *,
+    exclude_ids: Collection[int] = (),
+    attempted_ids: set[int] | None = None,
+    summarize: bool = True,
+    aspect_ids: Collection[str] | None = None,
+    issue_ids: Collection[int] | None = None,
+) -> FixStats:
+    """Run the fix workflow and return its counters.
+
+    ``exclude_ids`` / ``attempted_ids`` let the combined workflow keep a
+    per-run "already attempted" set across multiple drain calls.
+    ``aspect_ids``/``issue_ids`` restrict the queue and the reported
+    ``remaining`` count to the matching issues.  ``summarize=False`` suppresses
+    the per-call fix summary so the combined workflow can print one unified
+    end-of-run line instead.
+    """
+    workflow = _FixWorkflow(
+        app,
+        limit,
+        exclude_ids=exclude_ids,
+        attempted_ids=attempted_ids,
+        aspect_ids=aspect_ids,
+        issue_ids=issue_ids,
+    )
+    compiled = workflow.build_graph().compile()
+    final = cast(
+        dict[str, Any],
+        compiled.invoke(FixState(), {"recursion_limit": workflow.recursion_limit}),
+    )
+    stats = cast(FixStats, final["stats"])
+    if summarize:
+        remaining = app.database.count_issues(aspect_ids=aspect_ids, issue_ids=issue_ids)
+        app.reporter.fix_summary(stats, remaining=remaining)
+    return stats
+
+
+_SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
+_UNKNOWN_SEVERITY_RANK = len(_SEVERITY_RANK)
 
 
 class _FixWorkflow:
@@ -575,45 +616,6 @@ class _FixWorkflow:
         graph.add_edge("success", "select")
         graph.add_edge("fail", "select")
         return graph
-
-
-def run_fix(
-    app: AppContext,
-    limit: int = 0,
-    *,
-    exclude_ids: Collection[int] = (),
-    attempted_ids: set[int] | None = None,
-    summarize: bool = True,
-    aspect_ids: Collection[str] | None = None,
-    issue_ids: Collection[int] | None = None,
-) -> FixStats:
-    """Run the fix workflow and return its counters.
-
-    ``exclude_ids`` / ``attempted_ids`` let the combined workflow keep a
-    per-run "already attempted" set across multiple drain calls.
-    ``aspect_ids``/``issue_ids`` restrict the queue and the reported
-    ``remaining`` count to the matching issues.  ``summarize=False`` suppresses
-    the per-call fix summary so the combined workflow can print one unified
-    end-of-run line instead.
-    """
-    workflow = _FixWorkflow(
-        app,
-        limit,
-        exclude_ids=exclude_ids,
-        attempted_ids=attempted_ids,
-        aspect_ids=aspect_ids,
-        issue_ids=issue_ids,
-    )
-    compiled = workflow.build_graph().compile()
-    final = cast(
-        dict[str, Any],
-        compiled.invoke(FixState(), {"recursion_limit": workflow.recursion_limit}),
-    )
-    stats = cast(FixStats, final["stats"])
-    if summarize:
-        remaining = app.database.count_issues(aspect_ids=aspect_ids, issue_ids=issue_ids)
-        app.reporter.fix_summary(stats, remaining=remaining)
-    return stats
 
 
 __all__ = [

@@ -65,10 +65,6 @@ ASPECT_LIBRARY: tuple[AspectDraft, ...] = (
 )
 
 
-def _default_answers(question: str) -> str:
-    return input(question)
-
-
 def ask(question: str, *, answers: Answers, default: str | None = None) -> str:
     """Ask *question* through the answers seam and return the stripped answer.
 
@@ -79,21 +75,6 @@ def ask(question: str, *, answers: Answers, default: str | None = None) -> str:
     if value == "" and default is not None:
         return default
     return value
-
-
-def _collect_aspect(answers: Answers) -> AspectDraft | None:
-    answer = ask("Add a code-review aspect? [y/N]:", answers=answers).lower()
-    if answer not in ("y", "yes"):
-        return None
-    draft = ASPECT_LIBRARY[0]
-    print(f"Aspect prompt: {draft.prompt}")
-    files = ask(
-        f"Files scope for aspect {draft.id!r} (comma-separated paths or globs, empty for all):",
-        answers=answers,
-        default=ALL_FILES_SCOPE,
-    )
-    scope = tuple(part.strip() for part in files.split(",") if part.strip()) or (ALL_FILES_SCOPE,)
-    return AspectDraft(id=draft.id, prompt=draft.prompt, files=scope)
 
 
 def collect_answers(answers: Answers | None = None) -> InitAnswers:
@@ -119,48 +100,6 @@ def collect_answers(answers: Answers | None = None) -> InitAnswers:
         raise InitError("at least one [[verify]] command is required in the dumped khorek.toml")
     aspect = _collect_aspect(answers=provider)
     return InitAnswers(base_url=base_url, model=model, verify_cmd=verify_cmd, aspect=aspect)
-
-
-def _toml_string(value: str) -> str:
-    """Render *value* as a single-line TOML basic string."""
-    pieces = ['"']
-    for char in value:
-        if char == "\\":
-            pieces.append("\\\\")
-        elif char == '"':
-            pieces.append('\\"')
-        elif char == "\n":
-            pieces.append("\\n")
-        elif char == "\r":
-            pieces.append("\\r")
-        elif char == "\t":
-            pieces.append("\\t")
-        elif ord(char) < 0x20 or ord(char) == 0x7F:
-            pieces.append(f"\\u{ord(char):04X}")
-        else:
-            pieces.append(char)
-    pieces.append('"')
-    return "".join(pieces)
-
-
-def _toml_value(value: object) -> str:
-    """Render *value* as a TOML scalar literal."""
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, str):
-        return _toml_string(value)
-    if isinstance(value, int):
-        return str(value)
-    if isinstance(value, float):
-        return repr(value)
-    raise TypeError(f"unsupported TOML value: {value!r}")
-
-
-def _commented(key: str, default: object) -> str:
-    """Render an optional key commented out; the built-in default is shown when one exists."""
-    if default is None:
-        return f"# {key}"
-    return f"# {key} = {_toml_value(default)}"
 
 
 def render_init_config(answers: InitAnswers) -> str:
@@ -239,6 +178,67 @@ def resolve_config_name(name: str) -> str:
 def init_config_path(destination: Path, config_name: str) -> Path:
     """Return the dumped config path inside *destination*."""
     return destination / resolve_config_name(config_name)
+
+
+def _default_answers(question: str) -> str:
+    return input(question)
+
+
+def _collect_aspect(answers: Answers) -> AspectDraft | None:
+    answer = ask("Add a code-review aspect? [y/N]:", answers=answers).lower()
+    if answer not in ("y", "yes"):
+        return None
+    draft = ASPECT_LIBRARY[0]
+    print(f"Aspect prompt: {draft.prompt}")
+    files = ask(
+        f"Files scope for aspect {draft.id!r} (comma-separated paths or globs, empty for all):",
+        answers=answers,
+        default=ALL_FILES_SCOPE,
+    )
+    scope = tuple(part.strip() for part in files.split(",") if part.strip()) or (ALL_FILES_SCOPE,)
+    return AspectDraft(id=draft.id, prompt=draft.prompt, files=scope)
+
+
+def _toml_string(value: str) -> str:
+    """Render *value* as a single-line TOML basic string."""
+    pieces = ['"']
+    for char in value:
+        if char == "\\":
+            pieces.append("\\\\")
+        elif char == '"':
+            pieces.append('\\"')
+        elif char == "\n":
+            pieces.append("\\n")
+        elif char == "\r":
+            pieces.append("\\r")
+        elif char == "\t":
+            pieces.append("\\t")
+        elif ord(char) < 0x20 or ord(char) == 0x7F:
+            pieces.append(f"\\u{ord(char):04X}")
+        else:
+            pieces.append(char)
+    pieces.append('"')
+    return "".join(pieces)
+
+
+def _toml_value(value: object) -> str:
+    """Render *value* as a TOML scalar literal."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return _toml_string(value)
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return repr(value)
+    raise TypeError(f"unsupported TOML value: {value!r}")
+
+
+def _commented(key: str, default: object) -> str:
+    """Render an optional key commented out; the built-in default is shown when one exists."""
+    if default is None:
+        return f"# {key}"
+    return f"# {key} = {_toml_value(default)}"
 
 
 __all__ = [

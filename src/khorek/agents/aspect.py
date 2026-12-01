@@ -18,7 +18,6 @@ from khorek.llm import LLMClient, Tool
 from khorek.prompts import default_prompt
 
 Severity = Literal["low", "medium", "high"]
-_VALID_SEVERITIES = frozenset({"low", "medium", "high"})
 
 
 class ReportedIssue(BaseModel):
@@ -201,6 +200,9 @@ class AspectAgent:
             agent=f"aspect:{aspect.id}:{path}:revalidate",
             reasoning_effort=self._config.reasoning_effort,
         ).data_of(RevalidationReport)
+
+
+_VALID_SEVERITIES = frozenset({"low", "medium", "high"})
 
 
 def _revalidate_user_prompt(

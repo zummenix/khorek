@@ -78,6 +78,199 @@ def fit_result(
     return fallbacks[-1]
 
 
+def read_file_tool(root: Path, max_file_bytes: int, max_tool_output_bytes: int) -> Tool:
+    """Create the self-truncating ``read_file`` tool."""
+    root_real = Path(os.path.realpath(root))
+
+    def handler(arguments: dict[str, Any]) -> dict[str, Any]:
+        raw = string_argument(arguments, "path")
+        offset = optional_int_argument(arguments, "offset")
+        limit = optional_int_argument(arguments, "limit")
+        resolved, relative = _resolve_file(root, root_real, raw)
+        try:
+            if resolved.stat().st_size > max_file_bytes:
+                raise ToolValidationError(
+                    f"file is larger than max_file_bytes={max_file_bytes}: {relative}"
+                )
+            text = read_text_file(resolved)
+        except OSError as exc:
+            raise ToolValidationError(f"cannot read {relative}: {exc}") from exc
+
+        lines = text.splitlines() or [""]
+        total = len(lines)
+        start = 1 if offset is None or offset <= 0 else offset
+        start = min(start, total)
+        requested = total - start + 1
+        if limit is not None and limit > 0:
+            requested = min(requested, limit)
+        requested = min(requested, MAX_FILE_LINES)
+
+        return _fit_read_file_result(
+            relative, lines, text, start, requested, total, max_tool_output_bytes
+        )
+
+    return Tool(
+        name="read_file",
+        description=(
+            "Read a UTF-8 text file from the project. The path must be relative to "
+            "the project root. Reads lines *offset* through *offset+limit-1* "
+            "(1-based); both are optional and default to the whole file. The "
+            "result includes the line range, the number of lines shown, how many "
+            "lines remain unread, and the numbered lines themselves; when "
+            "truncated is true, use a later offset to keep reading."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Project-relative path of the file to read.",
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "1-based first line to read (default 1).",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of lines to read (default: all "
+                    "lines from offset).",
+                },
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+        handler=handler,
+    )
+
+
+def grep_tool(root: Path, max_file_bytes: int, max_tool_output_bytes: int) -> Tool:
+    """Create the ``grep`` tool (Python regular expressions, 1-based lines)."""
+    root_real = Path(os.path.realpath(root))
+
+    def handler(arguments: dict[str, Any]) -> dict[str, Any]:
+        pattern = string_argument(arguments, "pattern")
+        target = string_argument(arguments, "path", default=".")
+        glob = optional_string_argument(arguments, "glob")
+        requested = optional_int_argument(arguments, "limit")
+        match_limit = MAX_GREP_MATCHES
+        if requested is not None and requested > 0:
+            match_limit = min(requested, MAX_GREP_MATCHES)
+        try:
+            regex = re.compile(pattern)
+        except re.error as exc:
+            raise ToolValidationError(f"invalid regular expression: {exc}") from exc
+
+        glob_spec = PathSpec.from_lines("gitignore", [glob]) if glob else None
+        matches: list[dict[str, Any]] = []
+        truncated = False
+        for absolute, relative in _iter_grep_candidates(root, root_real, target, max_file_bytes):
+            if glob_spec is not None and not glob_spec.match_file(relative):
+                continue
+            try:
+                content = read_text_file(absolute)
+            except OSError:
+                continue
+            for line_number, line in enumerate(content.splitlines(), 1):
+                if regex.search(line):
+                    if len(matches) >= match_limit:
+                        truncated = True
+                        break
+                    matches.append({"path": relative, "line": line_number, "text": line})
+            if truncated:
+                break
+        return _fit_grep_result(matches, truncated, max_tool_output_bytes)
+
+    return Tool(
+        name="grep",
+        description=(
+            "Search project text files with a Python regular expression. Returns "
+            "matches with 1-based line numbers. Optionally restrict to a path and a "
+            "glob (gitignore-style, e.g. '*.py'). At most *limit* matches are "
+            f"returned (default and hard cap {MAX_GREP_MATCHES}); long match lines "
+            "and matches beyond the harness output budget are dropped or cut "
+            "short, and truncated is set."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "pattern": {
+                    "type": "string",
+                    "description": "Python regular expression to search for.",
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Project-relative file or directory (default '.').",
+                },
+                "glob": {
+                    "type": "string",
+                    "description": "Optional gitignore-style glob filter, e.g. '*.py'.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": (
+                        f"Maximum matches to return (default and hard cap {MAX_GREP_MATCHES})."
+                    ),
+                },
+            },
+            "required": ["pattern"],
+            "additionalProperties": False,
+        },
+        handler=handler,
+    )
+
+
+def list_files_tool(root: Path, max_tool_output_bytes: int) -> Tool:
+    """Create the self-truncating ``list_files`` tool."""
+
+    def handler(arguments: dict[str, Any]) -> dict[str, Any]:
+        target = string_argument(arguments, "path", default=".")
+        pattern = optional_string_argument(arguments, "pattern")
+        files = walk_files(root, target)
+        if pattern:
+            if "*" in pattern or "?" in pattern or "[" in pattern:
+                files = [path for path in files if fnmatch.fnmatch(path.as_posix(), pattern)]
+            else:
+                files = [path for path in files if path.as_posix() == pattern]
+        truncated = len(files) > MAX_LISTED_FILES
+        listed = [path.as_posix() for path in files[:MAX_LISTED_FILES]]
+        return _fit_list_files_result(listed, truncated, max_tool_output_bytes)
+
+    return Tool(
+        name="list_files",
+        description=(
+            "List project files under a path, relative to the project root, sorted. "
+            "Optionally filter with a shell-style pattern (e.g. '*.py'). The "
+            "list is capped by the harness output budget; truncated is set when "
+            "files were dropped."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Project-relative directory (default '.').",
+                },
+                "pattern": {
+                    "type": "string",
+                    "description": "Optional shell-style filename pattern.",
+                },
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+        handler=handler,
+    )
+
+
+def read_only_tools(root: Path, max_file_bytes: int, max_tool_output_bytes: int) -> list[Tool]:
+    """The shared read-only tool set used by both agents."""
+    return [
+        read_file_tool(root, max_file_bytes, max_tool_output_bytes),
+        grep_tool(root, max_file_bytes, max_tool_output_bytes),
+        list_files_tool(root, max_tool_output_bytes),
+    ]
+
+
 def _resolve_file(root: Path, root_real: Path, raw: str) -> tuple[Path, str]:
     try:
         resolved = resolve_within_root(root, raw)
@@ -161,71 +354,6 @@ def _fit_read_file_result(
     return best
 
 
-def read_file_tool(root: Path, max_file_bytes: int, max_tool_output_bytes: int) -> Tool:
-    """Create the self-truncating ``read_file`` tool."""
-    root_real = Path(os.path.realpath(root))
-
-    def handler(arguments: dict[str, Any]) -> dict[str, Any]:
-        raw = string_argument(arguments, "path")
-        offset = optional_int_argument(arguments, "offset")
-        limit = optional_int_argument(arguments, "limit")
-        resolved, relative = _resolve_file(root, root_real, raw)
-        try:
-            if resolved.stat().st_size > max_file_bytes:
-                raise ToolValidationError(
-                    f"file is larger than max_file_bytes={max_file_bytes}: {relative}"
-                )
-            text = read_text_file(resolved)
-        except OSError as exc:
-            raise ToolValidationError(f"cannot read {relative}: {exc}") from exc
-
-        lines = text.splitlines() or [""]
-        total = len(lines)
-        start = 1 if offset is None or offset <= 0 else offset
-        start = min(start, total)
-        requested = total - start + 1
-        if limit is not None and limit > 0:
-            requested = min(requested, limit)
-        requested = min(requested, MAX_FILE_LINES)
-
-        return _fit_read_file_result(
-            relative, lines, text, start, requested, total, max_tool_output_bytes
-        )
-
-    return Tool(
-        name="read_file",
-        description=(
-            "Read a UTF-8 text file from the project. The path must be relative to "
-            "the project root. Reads lines *offset* through *offset+limit-1* "
-            "(1-based); both are optional and default to the whole file. The "
-            "result includes the line range, the number of lines shown, how many "
-            "lines remain unread, and the numbered lines themselves; when "
-            "truncated is true, use a later offset to keep reading."
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "Project-relative path of the file to read.",
-                },
-                "offset": {
-                    "type": "integer",
-                    "description": "1-based first line to read (default 1).",
-                },
-                "limit": {
-                    "type": "integer",
-                    "description": "Maximum number of lines to read (default: all "
-                    "lines from offset).",
-                },
-            },
-            "required": ["path"],
-            "additionalProperties": False,
-        },
-        handler=handler,
-    )
-
-
 def _iter_grep_candidates(
     root: Path, root_real: Path, target: str, max_file_bytes: int
 ) -> list[tuple[Path, str]]:
@@ -298,82 +426,6 @@ def _fit_grep_result(
     return _grep_result(matches[:best], True)
 
 
-def grep_tool(root: Path, max_file_bytes: int, max_tool_output_bytes: int) -> Tool:
-    """Create the ``grep`` tool (Python regular expressions, 1-based lines)."""
-    root_real = Path(os.path.realpath(root))
-
-    def handler(arguments: dict[str, Any]) -> dict[str, Any]:
-        pattern = string_argument(arguments, "pattern")
-        target = string_argument(arguments, "path", default=".")
-        glob = optional_string_argument(arguments, "glob")
-        requested = optional_int_argument(arguments, "limit")
-        match_limit = MAX_GREP_MATCHES
-        if requested is not None and requested > 0:
-            match_limit = min(requested, MAX_GREP_MATCHES)
-        try:
-            regex = re.compile(pattern)
-        except re.error as exc:
-            raise ToolValidationError(f"invalid regular expression: {exc}") from exc
-
-        glob_spec = PathSpec.from_lines("gitignore", [glob]) if glob else None
-        matches: list[dict[str, Any]] = []
-        truncated = False
-        for absolute, relative in _iter_grep_candidates(root, root_real, target, max_file_bytes):
-            if glob_spec is not None and not glob_spec.match_file(relative):
-                continue
-            try:
-                content = read_text_file(absolute)
-            except OSError:
-                continue
-            for line_number, line in enumerate(content.splitlines(), 1):
-                if regex.search(line):
-                    if len(matches) >= match_limit:
-                        truncated = True
-                        break
-                    matches.append({"path": relative, "line": line_number, "text": line})
-            if truncated:
-                break
-        return _fit_grep_result(matches, truncated, max_tool_output_bytes)
-
-    return Tool(
-        name="grep",
-        description=(
-            "Search project text files with a Python regular expression. Returns "
-            "matches with 1-based line numbers. Optionally restrict to a path and a "
-            "glob (gitignore-style, e.g. '*.py'). At most *limit* matches are "
-            f"returned (default and hard cap {MAX_GREP_MATCHES}); long match lines "
-            "and matches beyond the harness output budget are dropped or cut "
-            "short, and truncated is set."
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "pattern": {
-                    "type": "string",
-                    "description": "Python regular expression to search for.",
-                },
-                "path": {
-                    "type": "string",
-                    "description": "Project-relative file or directory (default '.').",
-                },
-                "glob": {
-                    "type": "string",
-                    "description": "Optional gitignore-style glob filter, e.g. '*.py'.",
-                },
-                "limit": {
-                    "type": "integer",
-                    "description": (
-                        f"Maximum matches to return (default and hard cap {MAX_GREP_MATCHES})."
-                    ),
-                },
-            },
-            "required": ["pattern"],
-            "additionalProperties": False,
-        },
-        handler=handler,
-    )
-
-
 def _list_files_result(files: list[str], truncated: bool) -> dict[str, Any]:
     return {"files": files, "count": len(files), "truncated": truncated}
 
@@ -397,58 +449,6 @@ def _fit_list_files_result(
     if best < 0:
         best = 0
     return _list_files_result(files[:best], True)
-
-
-def list_files_tool(root: Path, max_tool_output_bytes: int) -> Tool:
-    """Create the self-truncating ``list_files`` tool."""
-
-    def handler(arguments: dict[str, Any]) -> dict[str, Any]:
-        target = string_argument(arguments, "path", default=".")
-        pattern = optional_string_argument(arguments, "pattern")
-        files = walk_files(root, target)
-        if pattern:
-            if "*" in pattern or "?" in pattern or "[" in pattern:
-                files = [path for path in files if fnmatch.fnmatch(path.as_posix(), pattern)]
-            else:
-                files = [path for path in files if path.as_posix() == pattern]
-        truncated = len(files) > MAX_LISTED_FILES
-        listed = [path.as_posix() for path in files[:MAX_LISTED_FILES]]
-        return _fit_list_files_result(listed, truncated, max_tool_output_bytes)
-
-    return Tool(
-        name="list_files",
-        description=(
-            "List project files under a path, relative to the project root, sorted. "
-            "Optionally filter with a shell-style pattern (e.g. '*.py'). The "
-            "list is capped by the harness output budget; truncated is set when "
-            "files were dropped."
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "Project-relative directory (default '.').",
-                },
-                "pattern": {
-                    "type": "string",
-                    "description": "Optional shell-style filename pattern.",
-                },
-            },
-            "required": [],
-            "additionalProperties": False,
-        },
-        handler=handler,
-    )
-
-
-def read_only_tools(root: Path, max_file_bytes: int, max_tool_output_bytes: int) -> list[Tool]:
-    """The shared read-only tool set used by both agents."""
-    return [
-        read_file_tool(root, max_file_bytes, max_tool_output_bytes),
-        grep_tool(root, max_file_bytes, max_tool_output_bytes),
-        list_files_tool(root, max_tool_output_bytes),
-    ]
 
 
 __all__ = [

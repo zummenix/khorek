@@ -9,6 +9,27 @@ from pydantic import BaseModel
 from khorek.llm import Tool
 
 
+def flat_schema(model: type[BaseModel]) -> dict[str, Any]:
+    """Return ``model_json_schema()`` with every ``$ref`` inlined."""
+    schema = model.model_json_schema()
+    definitions = schema.get("$defs", {})
+    if not isinstance(definitions, dict):
+        definitions = {}
+    flattened = _inline_refs(schema, definitions)
+    assert isinstance(flattened, dict)
+    return flattened
+
+
+def terminal_tool(name: str, description: str, model: type[BaseModel]) -> Tool:
+    """Build a terminal tool with a flat Pydantic-generated parameter schema."""
+    return Tool(
+        name=name,
+        description=description,
+        parameters=flat_schema(model),
+        handler=None,
+    )
+
+
 def _inline_refs(node: Any, definitions: dict[str, Any]) -> Any:
     """Inline JSON-schema ``$ref``s.
 
@@ -30,24 +51,3 @@ def _inline_refs(node: Any, definitions: dict[str, Any]) -> Any:
     if isinstance(node, list):
         return [_inline_refs(item, definitions) for item in node]
     return node
-
-
-def flat_schema(model: type[BaseModel]) -> dict[str, Any]:
-    """Return ``model_json_schema()`` with every ``$ref`` inlined."""
-    schema = model.model_json_schema()
-    definitions = schema.get("$defs", {})
-    if not isinstance(definitions, dict):
-        definitions = {}
-    flattened = _inline_refs(schema, definitions)
-    assert isinstance(flattened, dict)
-    return flattened
-
-
-def terminal_tool(name: str, description: str, model: type[BaseModel]) -> Tool:
-    """Build a terminal tool with a flat Pydantic-generated parameter schema."""
-    return Tool(
-        name=name,
-        description=description,
-        parameters=flat_schema(model),
-        handler=None,
-    )

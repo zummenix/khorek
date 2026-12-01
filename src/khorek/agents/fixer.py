@@ -54,18 +54,6 @@ class FixOutcome:
     summary: str
 
 
-def _resolve_existing(root: Path, raw: str) -> tuple[Path, str]:
-    """Resolve an existing file inside the root, for editing."""
-    root_real = Path(os.path.realpath(root))
-    try:
-        resolved = resolve_within_root(root, raw)
-    except PathEscapeError as exc:
-        raise ToolValidationError(str(exc)) from exc
-    if not resolved.is_file():
-        raise ToolValidationError(f"not a file: {raw}")
-    return resolved, resolved.relative_to(root_real).as_posix()
-
-
 def edit_file_tool(root: Path, snapshotter: Snapshotter, max_tool_output_bytes: int) -> Tool:
     """Create the exact-match ``edit_file`` tool."""
 
@@ -214,6 +202,66 @@ def report_fix_result_tool() -> Tool:
     )
 
 
+class FixerAgent:
+    """Runs one bounded Fixer round for one issue."""
+
+    def __init__(
+        self,
+        client: LLMClient,
+        *,
+        project_root: Path,
+        config: FixerAgentConfig,
+        defaults: DefaultsConfig,
+        snapshotter: Snapshotter,
+    ) -> None:
+        self._client = client
+        self._config = config
+        self._snapshotter = snapshotter
+        self._system_prompt = default_prompt("fixer")
+        self._tools = [
+            read_file_tool(project_root, defaults.max_file_bytes, defaults.max_tool_output_bytes),
+            edit_file_tool(project_root, snapshotter, defaults.max_tool_output_bytes),
+            write_file_tool(project_root, snapshotter, defaults.max_tool_output_bytes),
+            report_fix_result_tool(),
+        ]
+
+    def fix(
+        self,
+        issue: Issue,
+        path: str,
+        content: str,
+        *,
+        previous_failure: str | None = None,
+        previous_source: str | None = None,
+    ) -> FixOutcome:
+        """Run one Fixer round and return its reported outcome."""
+        data = self._client.run_agent(
+            system_prompt=self._system_prompt,
+            user_prompt=_build_user_prompt(issue, path, content, previous_failure, previous_source),
+            tools=self._tools,
+            max_tool_calls=self._config.max_tool_calls,
+            force_tool_call=True,
+            text_is_final=False,
+            terminal_tool="report_fix_result",
+            terminal_schema=FixReport,
+            agent=f"fixer:#{issue.id}:{path}",
+            reasoning_effort=self._config.reasoning_effort,
+        ).data_of(FixReport)
+        return FixOutcome(fixed=data.fixed, summary=data.summary.strip())
+
+
+def _resolve_existing(root: Path, raw: str) -> tuple[Path, str]:
+    """Resolve an existing file inside the root, for editing."""
+    root_real = Path(os.path.realpath(root))
+    try:
+        resolved = resolve_within_root(root, raw)
+    except PathEscapeError as exc:
+        raise ToolValidationError(str(exc)) from exc
+    if not resolved.is_file():
+        raise ToolValidationError(f"not a file: {raw}")
+    return resolved, resolved.relative_to(root_real).as_posix()
+
+
 def _build_user_prompt(
     issue: Issue,
     path: str,
@@ -261,54 +309,6 @@ def _build_user_prompt(
         "short explanation."
     )
     return "\n".join(parts)
-
-
-class FixerAgent:
-    """Runs one bounded Fixer round for one issue."""
-
-    def __init__(
-        self,
-        client: LLMClient,
-        *,
-        project_root: Path,
-        config: FixerAgentConfig,
-        defaults: DefaultsConfig,
-        snapshotter: Snapshotter,
-    ) -> None:
-        self._client = client
-        self._config = config
-        self._snapshotter = snapshotter
-        self._system_prompt = default_prompt("fixer")
-        self._tools = [
-            read_file_tool(project_root, defaults.max_file_bytes, defaults.max_tool_output_bytes),
-            edit_file_tool(project_root, snapshotter, defaults.max_tool_output_bytes),
-            write_file_tool(project_root, snapshotter, defaults.max_tool_output_bytes),
-            report_fix_result_tool(),
-        ]
-
-    def fix(
-        self,
-        issue: Issue,
-        path: str,
-        content: str,
-        *,
-        previous_failure: str | None = None,
-        previous_source: str | None = None,
-    ) -> FixOutcome:
-        """Run one Fixer round and return its reported outcome."""
-        data = self._client.run_agent(
-            system_prompt=self._system_prompt,
-            user_prompt=_build_user_prompt(issue, path, content, previous_failure, previous_source),
-            tools=self._tools,
-            max_tool_calls=self._config.max_tool_calls,
-            force_tool_call=True,
-            text_is_final=False,
-            terminal_tool="report_fix_result",
-            terminal_schema=FixReport,
-            agent=f"fixer:#{issue.id}:{path}",
-            reasoning_effort=self._config.reasoning_effort,
-        ).data_of(FixReport)
-        return FixOutcome(fixed=data.fixed, summary=data.summary.strip())
 
 
 __all__ = [

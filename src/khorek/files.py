@@ -42,108 +42,6 @@ class PathEscapeError(ValueError):
     """Raised when a requested path resolves outside the project root."""
 
 
-@dataclass(frozen=True)
-class _IgnoreRules:
-    """Combined root .gitignore and extra ignore patterns."""
-
-    specs: tuple[PathSpec, ...]
-
-    def ignored(self, relative: str) -> bool:
-        return any(spec.match_file(relative) for spec in self.specs)
-
-    def ignored_dir(self, relative: str) -> bool:
-        return self.ignored(relative.rstrip("/") + "/")
-
-
-def _load_ignore_rules(root: Path, extra_ignores: Iterable[str]) -> _IgnoreRules:
-    specs: list[PathSpec] = []
-    gitignore = root / ".gitignore"
-    if gitignore.is_file():
-        try:
-            text = gitignore.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            text = ""
-        if text:
-            specs.append(PathSpec.from_lines("gitignore", text.splitlines()))
-    extra = list(extra_ignores)
-    if extra:
-        specs.append(PathSpec.from_lines("gitignore", extra))
-    return _IgnoreRules(tuple(specs))
-
-
-def _is_inside(path: Path, root_real: Path) -> bool:
-    try:
-        path.relative_to(root_real)
-    except ValueError:
-        return False
-    return True
-
-
-def _relative_posix(path: Path, root_real: Path) -> str | None:
-    try:
-        return path.relative_to(root_real).as_posix()
-    except ValueError:
-        return None
-
-
-def _follow_symlink(path: Path, root_real: Path) -> Path | None:
-    """Resolve a symlink, returning ``None`` if it is broken or escapes root."""
-    try:
-        resolved = path.resolve(strict=True)
-    except OSError:
-        return None
-    if not _is_inside(resolved, root_real):
-        return None
-    return resolved
-
-
-def _walk_dir(
-    directory: Path,
-    root_real: Path,
-    rules: _IgnoreRules,
-    visited: set[tuple[int, int]],
-) -> Iterator[tuple[Path, str]]:
-    """Yield ``(absolute_path, relative_posix)`` for files under *directory*."""
-    try:
-        stat = directory.stat()
-    except OSError:
-        return
-    key = (stat.st_dev, stat.st_ino)
-    if key in visited:
-        return
-    visited.add(key)
-
-    try:
-        entries = sorted(directory.iterdir(), key=lambda entry: entry.name)
-    except OSError:
-        return
-
-    for entry in entries:
-        resolved = entry
-        if entry.is_symlink():
-            followed = _follow_symlink(entry, root_real)
-            if followed is None:
-                continue
-            resolved = followed
-
-        relative = _relative_posix(resolved, root_real)
-        if relative is None or relative == "":
-            continue
-
-        if resolved.is_dir():
-            if resolved.name in DEFAULT_IGNORED_DIRS:
-                continue
-            if rules.ignored_dir(relative):
-                continue
-            yield from _walk_dir(resolved, root_real, rules, visited)
-        elif resolved.is_file():
-            if any(part in DEFAULT_IGNORED_DIRS for part in Path(relative).parts):
-                continue
-            if rules.ignored(relative):
-                continue
-            yield resolved, relative
-
-
 def walk_files(root: Path, start: str | Path = ".") -> list[Path]:
     """List project files under *start*, relative to *root*, sorted.
 
@@ -168,46 +66,6 @@ def walk_files(root: Path, start: str | Path = ".") -> list[Path]:
     for _absolute, relative in _walk_dir(start_path, root_real, rules, visited):
         found.setdefault(relative, Path(relative))
     return sorted(found.values(), key=lambda path: path.as_posix())
-
-
-def _normalize_pattern(root_real: Path, raw: str | Path) -> tuple[str, Path] | None:
-    """Normalize a configured pattern to root-relative form.
-
-    Returns ``(pattern, root / pattern)`` or ``None`` when the pattern escapes
-    the project root.
-    """
-    candidate = Path(raw).expanduser()
-    if candidate.is_absolute():
-        try:
-            resolved = Path(os.path.realpath(candidate))
-        except OSError:
-            return None
-        if not _is_inside(resolved, root_real):
-            return None
-        candidate = resolved.relative_to(root_real)
-    normalized = Path(os.path.normpath(candidate.as_posix()))
-    if normalized.is_absolute() or ".." in normalized.parts:
-        return None
-    pattern = normalized.as_posix()
-    if pattern == "":
-        pattern = "."
-    return pattern, root_real / normalized
-
-
-def _is_binary_path(path: Path) -> bool:
-    try:
-        with path.open("rb") as handle:
-            probe = handle.read(_BINARY_PROBE_BYTES)
-    except OSError:
-        return True
-    return b"\x00" in probe
-
-
-def _is_oversized(path: Path, max_bytes: int) -> bool:
-    try:
-        return path.stat().st_size > max_bytes
-    except OSError:
-        return True
 
 
 def enumerate_files(
@@ -324,6 +182,148 @@ def sha256_file(path: Path) -> str:
 def read_text_file(path: Path) -> str:
     """Read a text file as UTF-8, replacing undecodable bytes."""
     return path.read_bytes().decode("utf-8", errors="replace")
+
+
+@dataclass(frozen=True)
+class _IgnoreRules:
+    """Combined root .gitignore and extra ignore patterns."""
+
+    specs: tuple[PathSpec, ...]
+
+    def ignored(self, relative: str) -> bool:
+        return any(spec.match_file(relative) for spec in self.specs)
+
+    def ignored_dir(self, relative: str) -> bool:
+        return self.ignored(relative.rstrip("/") + "/")
+
+
+def _load_ignore_rules(root: Path, extra_ignores: Iterable[str]) -> _IgnoreRules:
+    specs: list[PathSpec] = []
+    gitignore = root / ".gitignore"
+    if gitignore.is_file():
+        try:
+            text = gitignore.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        if text:
+            specs.append(PathSpec.from_lines("gitignore", text.splitlines()))
+    extra = list(extra_ignores)
+    if extra:
+        specs.append(PathSpec.from_lines("gitignore", extra))
+    return _IgnoreRules(tuple(specs))
+
+
+def _is_inside(path: Path, root_real: Path) -> bool:
+    try:
+        path.relative_to(root_real)
+    except ValueError:
+        return False
+    return True
+
+
+def _relative_posix(path: Path, root_real: Path) -> str | None:
+    try:
+        return path.relative_to(root_real).as_posix()
+    except ValueError:
+        return None
+
+
+def _follow_symlink(path: Path, root_real: Path) -> Path | None:
+    """Resolve a symlink, returning ``None`` if it is broken or escapes root."""
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return None
+    if not _is_inside(resolved, root_real):
+        return None
+    return resolved
+
+
+def _walk_dir(
+    directory: Path,
+    root_real: Path,
+    rules: _IgnoreRules,
+    visited: set[tuple[int, int]],
+) -> Iterator[tuple[Path, str]]:
+    """Yield ``(absolute_path, relative_posix)`` for files under *directory*."""
+    try:
+        stat = directory.stat()
+    except OSError:
+        return
+    key = (stat.st_dev, stat.st_ino)
+    if key in visited:
+        return
+    visited.add(key)
+
+    try:
+        entries = sorted(directory.iterdir(), key=lambda entry: entry.name)
+    except OSError:
+        return
+
+    for entry in entries:
+        resolved = entry
+        if entry.is_symlink():
+            followed = _follow_symlink(entry, root_real)
+            if followed is None:
+                continue
+            resolved = followed
+
+        relative = _relative_posix(resolved, root_real)
+        if relative is None or relative == "":
+            continue
+
+        if resolved.is_dir():
+            if resolved.name in DEFAULT_IGNORED_DIRS:
+                continue
+            if rules.ignored_dir(relative):
+                continue
+            yield from _walk_dir(resolved, root_real, rules, visited)
+        elif resolved.is_file():
+            if any(part in DEFAULT_IGNORED_DIRS for part in Path(relative).parts):
+                continue
+            if rules.ignored(relative):
+                continue
+            yield resolved, relative
+
+
+def _normalize_pattern(root_real: Path, raw: str | Path) -> tuple[str, Path] | None:
+    """Normalize a configured pattern to root-relative form.
+
+    Returns ``(pattern, root / pattern)`` or ``None`` when the pattern escapes
+    the project root.
+    """
+    candidate = Path(raw).expanduser()
+    if candidate.is_absolute():
+        try:
+            resolved = Path(os.path.realpath(candidate))
+        except OSError:
+            return None
+        if not _is_inside(resolved, root_real):
+            return None
+        candidate = resolved.relative_to(root_real)
+    normalized = Path(os.path.normpath(candidate.as_posix()))
+    if normalized.is_absolute() or ".." in normalized.parts:
+        return None
+    pattern = normalized.as_posix()
+    if pattern == "":
+        pattern = "."
+    return pattern, root_real / normalized
+
+
+def _is_binary_path(path: Path) -> bool:
+    try:
+        with path.open("rb") as handle:
+            probe = handle.read(_BINARY_PROBE_BYTES)
+    except OSError:
+        return True
+    return b"\x00" in probe
+
+
+def _is_oversized(path: Path, max_bytes: int) -> bool:
+    try:
+        return path.stat().st_size > max_bytes
+    except OSError:
+        return True
 
 
 __all__ = [
