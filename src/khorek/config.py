@@ -187,6 +187,38 @@ class Config(_StrictModel):
         return self
 
 
+def resolve_config_path(project_root: Path, config_path: Path | None = None) -> Path:
+    """Return the config file to load (``<project>/khorek.toml`` by default)."""
+    if config_path is None:
+        return project_root / "khorek.toml"
+    return config_path
+
+
+def load_config(project_root: Path, config_path: Path | None = None) -> Config:
+    """Load, validate, and env-override the project configuration."""
+    path = resolve_config_path(project_root, config_path)
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError as exc:
+        raise ConfigError(f"config file not found: {path}") from exc
+    except OSError as exc:
+        raise ConfigError(f"cannot read config file {path}: {exc}") from exc
+
+    try:
+        data = tomllib.loads(raw.decode("utf-8"))
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"config file {path} is not valid UTF-8: {exc}") from exc
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"cannot parse config file {path}: {exc}") from exc
+
+    try:
+        config = Config.model_validate(data)
+    except ValidationError as exc:
+        raise ConfigError(_format_validation_error(path, exc)) from exc
+
+    return _apply_env_overrides(config, path)
+
+
 def _env_overrides() -> dict[str, object]:
     """Collect and parse ``KHOREK_LLM_*`` overrides from the environment."""
     overrides: dict[str, object] = {}
@@ -230,38 +262,6 @@ def _apply_env_overrides(config: Config, path: Path) -> Config:
     except ValidationError as exc:
         raise ConfigError(_format_validation_error(path, exc)) from exc
     return config.model_copy(update={"llm": llm})
-
-
-def resolve_config_path(project_root: Path, config_path: Path | None = None) -> Path:
-    """Return the config file to load (``<project>/khorek.toml`` by default)."""
-    if config_path is None:
-        return project_root / "khorek.toml"
-    return config_path
-
-
-def load_config(project_root: Path, config_path: Path | None = None) -> Config:
-    """Load, validate, and env-override the project configuration."""
-    path = resolve_config_path(project_root, config_path)
-    try:
-        raw = path.read_bytes()
-    except FileNotFoundError as exc:
-        raise ConfigError(f"config file not found: {path}") from exc
-    except OSError as exc:
-        raise ConfigError(f"cannot read config file {path}: {exc}") from exc
-
-    try:
-        data = tomllib.loads(raw.decode("utf-8"))
-    except UnicodeDecodeError as exc:
-        raise ConfigError(f"config file {path} is not valid UTF-8: {exc}") from exc
-    except tomllib.TOMLDecodeError as exc:
-        raise ConfigError(f"cannot parse config file {path}: {exc}") from exc
-
-    try:
-        config = Config.model_validate(data)
-    except ValidationError as exc:
-        raise ConfigError(_format_validation_error(path, exc)) from exc
-
-    return _apply_env_overrides(config, path)
 
 
 __all__ = [

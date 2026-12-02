@@ -19,8 +19,6 @@ from khorek.llm import LLMClient, Tool
 from khorek.prompts import default_prompt
 from khorek.verify import Failure
 
-_VERIFIER_MAX_TURNS = 2
-
 
 class VerifierFailure(BaseModel):
     """One failure entry echoed back by the Verifier."""
@@ -84,26 +82,6 @@ def report_verification_tool() -> Tool:
     )
 
 
-def _user_prompt(failures: Sequence[Failure]) -> str:
-    payload = [
-        {
-            "cmd": failure.cmd,
-            "exit_code": failure.exit_code,
-            "output_tail": failure.output_tail,
-        }
-        for failure in failures
-    ]
-    return (
-        "The configured verification command failed, so the fix did not pass.\n"
-        "Write a concise, actionable summary for the fixer agent that will try "
-        "again. The exit code is authoritative: a non-zero exit or timeout is a "
-        "failure regardless of what the output says.\n\n"
-        "Failure data (JSON):\n"
-        f"{json.dumps(payload, indent=2, ensure_ascii=False)}\n\n"
-        "Finish by calling report_verification."
-    )
-
-
 class VerifierAgent:
     """Runs the Verifier's single terminal-tool call."""
 
@@ -128,6 +106,29 @@ class VerifierAgent:
             reasoning_effort=self._config.reasoning_effort,
         ).data_of(VerificationReport)
         return data.summary.strip()
+
+
+_VERIFIER_MAX_TURNS = 2
+
+
+def _user_prompt(failures: Sequence[Failure]) -> str:
+    payload = [
+        {
+            "cmd": failure.cmd,
+            "exit_code": failure.exit_code,
+            "output_tail": failure.output_tail,
+        }
+        for failure in failures
+    ]
+    return (
+        "The configured verification command failed, so the fix did not pass.\n"
+        "Write a concise, actionable summary for the fixer agent that will try "
+        "again. The exit code is authoritative: a non-zero exit or timeout is a "
+        "failure regardless of what the output says.\n\n"
+        "Failure data (JSON):\n"
+        f"{json.dumps(payload, indent=2, ensure_ascii=False)}\n\n"
+        "Finish by calling report_verification."
+    )
 
 
 __all__ = [

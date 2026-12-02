@@ -52,35 +52,6 @@ class IssueOutcome:
     action: str = ""
 
 
-def _lines(issue: Issue) -> str:
-    """``<line>`` or ``<start>-<end>`` for the issue's line span."""
-    if issue.line_start == issue.line_end:
-        return str(issue.line_start)
-    return f"{issue.line_start}-{issue.line_end}"
-
-
-def _pair_state_sha(database: Database, issue: Issue) -> str | None:
-    """The pair's state-row sha256, or None when the row is absent."""
-    row = database.get_state(issue.aspect_id, issue.path)
-    return row.sha256 if row is not None else None
-
-
-def _classify(database: Database, project_root: Path, issue: Issue) -> str:
-    """Classify one issue as FRESH / CHANGED / MISSING.
-
-    Staleness is a property of the (aspect, path) pair: MISSING when the file
-    is gone, FRESH when its current sha matches the pair's state row (or the
-    row is absent — a re-explore, not a prune), else CHANGED.
-    """
-    current = _current_sha(project_root, issue)
-    if current is None:
-        return MISSING
-    recorded = _pair_state_sha(database, issue)
-    if recorded is None or recorded == current:
-        return FRESH
-    return CHANGED
-
-
 def issue_status(database: Database, project_root: Path, issue: Issue) -> str:
     """Human status label for one issue (the ``status:`` field of show)."""
     status = _classify(database, project_root, issue)
@@ -121,17 +92,6 @@ def prune_stale(database: Database, project_root: Path) -> int:
     statuses = staleness(database, project_root)
     stale_ids = [issue_id for issue_id, status in statuses.items() if status != FRESH]
     return database.delete_issues(stale_ids)
-
-
-def _current_sha(project_root: Path, issue: Issue) -> str | None:
-    """The file's current sha256, or None when it is missing or unreadable."""
-    absolute = project_root / issue.path
-    if not absolute.is_file():
-        return None
-    try:
-        return sha256_file(absolute)
-    except OSError:
-        return None
 
 
 def dismiss(database: Database, project_root: Path, ids: Sequence[int]) -> list[IssueOutcome]:
@@ -202,15 +162,6 @@ def delete(database: Database, project_root: Path, ids: Sequence[int]) -> list[I
 # -- rendering -------------------------------------------------------------
 
 
-def _pad(value: str, width: int) -> str:
-    """Right-pad *value* to a column of *width* plus a >= 2-space gap.
-
-    *width* is the max field width of the column, so every field's successor
-    starts in the same column (dynamic table width, like ``ps``).
-    """
-    return value.ljust(width + 2)
-
-
 def render_list(issues: Sequence[Issue], *, stale: Mapping[int, str] | None) -> str:
     """Render the issues list block (rows plus footer), or ``no open issues``.
 
@@ -274,6 +225,58 @@ def render_show(issue: Issue, *, status: str) -> str:
     lines.append("")
     lines.append(issue.description)
     return "\n".join(lines)
+
+
+# -- private helpers --------------------------------------------------------
+
+
+def _lines(issue: Issue) -> str:
+    """``<line>`` or ``<start>-<end>`` for the issue's line span."""
+    if issue.line_start == issue.line_end:
+        return str(issue.line_start)
+    return f"{issue.line_start}-{issue.line_end}"
+
+
+def _pair_state_sha(database: Database, issue: Issue) -> str | None:
+    """The pair's state-row sha256, or None when the row is absent."""
+    row = database.get_state(issue.aspect_id, issue.path)
+    return row.sha256 if row is not None else None
+
+
+def _current_sha(project_root: Path, issue: Issue) -> str | None:
+    """The file's current sha256, or None when it is missing or unreadable."""
+    absolute = project_root / issue.path
+    if not absolute.is_file():
+        return None
+    try:
+        return sha256_file(absolute)
+    except OSError:
+        return None
+
+
+def _classify(database: Database, project_root: Path, issue: Issue) -> str:
+    """Classify one issue as FRESH / CHANGED / MISSING.
+
+    Staleness is a property of the (aspect, path) pair: MISSING when the file
+    is gone, FRESH when its current sha matches the pair's state row (or the
+    row is absent — a re-explore, not a prune), else CHANGED.
+    """
+    current = _current_sha(project_root, issue)
+    if current is None:
+        return MISSING
+    recorded = _pair_state_sha(database, issue)
+    if recorded is None or recorded == current:
+        return FRESH
+    return CHANGED
+
+
+def _pad(value: str, width: int) -> str:
+    """Right-pad *value* to a column of *width* plus a >= 2-space gap.
+
+    *width* is the max field width of the column, so every field's successor
+    starts in the same column (dynamic table width, like ``ps``).
+    """
+    return value.ljust(width + 2)
 
 
 __all__ = [

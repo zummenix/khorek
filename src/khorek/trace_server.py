@@ -28,12 +28,6 @@ from urllib.parse import parse_qs, urlsplit
 
 from khorek.trace import TraceStore
 
-_WEB_DIR = Path(__file__).resolve().parent / "web"
-_CONTENT_TYPES = {
-    ".html": "text/html; charset=utf-8",
-    ".js": "text/javascript; charset=utf-8",
-    ".css": "text/css; charset=utf-8",
-}
 SERVER_INFO_NAME = "server.pid"
 
 
@@ -53,169 +47,12 @@ def server_info_path(root: Path) -> Path:
     return Path(root) / SERVER_INFO_NAME
 
 
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
-def _read_info_file(root: Path) -> ServerInfo | None:
-    """Parse ``server.pid`` without checking whether the process is alive."""
-    try:
-        raw = server_info_path(root).read_text(encoding="utf-8")
-        data = json.loads(raw)
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    try:
-        return ServerInfo(
-            pid=int(data["pid"]),
-            host=str(data["host"]),
-            port=int(data["port"]),
-            url=str(data["url"]),
-            root=Path(data.get("root", root)),
-        )
-    except (KeyError, TypeError, ValueError):
-        return None
-
-
 def read_server_info(root: Path) -> ServerInfo | None:
     """Return live viewer info for *root*, or ``None`` for a stale/missing file."""
     info = _read_info_file(root)
     if info is None or not _pid_alive(info.pid):
         return None
     return info
-
-
-def _write_server_info(root: Path, info: ServerInfo) -> None:
-    path = server_info_path(root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(
-        json.dumps(
-            {
-                "pid": info.pid,
-                "host": info.host,
-                "port": info.port,
-                "url": info.url,
-                "root": str(info.root),
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    temporary.replace(path)
-
-
-def _remove_server_info(root: Path, pid: int | None = None) -> None:
-    """Remove ``server.pid`` when it names *pid* (or unconditionally)."""
-    path = server_info_path(root)
-    if pid is not None:
-        info = _read_info_file(root)
-        if info is not None and info.pid != pid:
-            return
-    try:
-        path.unlink(missing_ok=True)
-    except OSError:
-        pass
-
-
-def _probe(url: str, root: Path, *, timeout: float = 1.0) -> bool:
-    """Return ``True`` when *url* serves the trace root *root*."""
-    try:
-        with urllib.request.urlopen(url.rstrip("/") + "/api/runs", timeout=timeout) as response:
-            payload = json.loads(response.read())
-    except (OSError, ValueError):
-        return False
-    if not isinstance(payload, dict):
-        return False
-    try:
-        served = Path(str(payload.get("root"))).resolve()
-    except OSError:
-        return False
-    return served == Path(root).resolve()
-
-
-def _looks_like_viewer(pid: int) -> bool | None:
-    """Best-effort guard against signalling a recycled PID.
-
-    ``None`` means the command line could not be inspected (for example ``ps``
-    is missing or restricted), so the caller must fall back to probing the
-    recorded URL.
-    """
-    try:
-        result = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "command="],
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if result.returncode != 0:
-        return None
-    command = result.stdout.lower()
-    return "khorek" in command and "traces" in command
-
-
-def _spawn(
-    root: Path,
-    *,
-    host: str,
-    port: int,
-    open_browser: bool,
-) -> subprocess.Popen[bytes] | None:
-    command = [
-        sys.executable,
-        "-m",
-        "khorek",
-        "traces",
-        "--trace-dir",
-        str(root),
-        "--host",
-        host,
-        "--port",
-        str(port),
-    ]
-    if not open_browser:
-        command.append("--no-open")
-    try:
-        return subprocess.Popen(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            close_fds=True,
-        )
-    except OSError as exc:
-        print(f"khorek: cannot start trace viewer: {exc}", file=sys.stderr)
-        return None
-
-
-def _wait_for_server(
-    process: subprocess.Popen[bytes],
-    root: Path,
-    *,
-    wait: float,
-) -> ServerInfo | None:
-    deadline = time.monotonic() + wait
-    while time.monotonic() < deadline:
-        info = read_server_info(root)
-        if info is not None and info.pid == process.pid and _probe(info.url, root):
-            return info
-        if process.poll() is not None:
-            return None
-        time.sleep(0.05)
-    return None
 
 
 def start_viewer(
@@ -295,24 +132,6 @@ def stop_viewer(root: Path, *, wait: float = 5.0) -> ServerInfo | None:
         pass
     _remove_server_info(root, info.pid)
     return info
-
-
-def _read_asset(name: str) -> bytes:
-    return (_WEB_DIR / name).read_bytes()
-
-
-def _json_response(handler: BaseHTTPRequestHandler, payload: object, status: int = 200) -> None:
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    handler.send_response(status)
-    handler.send_header("Content-Type", "application/json; charset=utf-8")
-    handler.send_header("Content-Length", str(len(body)))
-    handler.send_header("Cache-Control", "no-store")
-    handler.end_headers()
-    handler.wfile.write(body)
-
-
-def _error(handler: BaseHTTPRequestHandler, status: int, message: str) -> None:
-    _json_response(handler, {"error": message}, status=status)
 
 
 def make_handler(store: TraceStore) -> type[BaseHTTPRequestHandler]:
@@ -484,6 +303,189 @@ def serve(
     finally:
         server.server_close()
         _remove_server_info(Path(root), os.getpid())
+
+
+_WEB_DIR = Path(__file__).resolve().parent / "web"
+_CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+}
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _read_info_file(root: Path) -> ServerInfo | None:
+    """Parse ``server.pid`` without checking whether the process is alive."""
+    try:
+        raw = server_info_path(root).read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        return ServerInfo(
+            pid=int(data["pid"]),
+            host=str(data["host"]),
+            port=int(data["port"]),
+            url=str(data["url"]),
+            root=Path(data.get("root", root)),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _write_server_info(root: Path, info: ServerInfo) -> None:
+    path = server_info_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(
+        json.dumps(
+            {
+                "pid": info.pid,
+                "host": info.host,
+                "port": info.port,
+                "url": info.url,
+                "root": str(info.root),
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    temporary.replace(path)
+
+
+def _remove_server_info(root: Path, pid: int | None = None) -> None:
+    """Remove ``server.pid`` when it names *pid* (or unconditionally)."""
+    path = server_info_path(root)
+    if pid is not None:
+        info = _read_info_file(root)
+        if info is not None and info.pid != pid:
+            return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _probe(url: str, root: Path, *, timeout: float = 1.0) -> bool:
+    """Return ``True`` when *url* serves the trace root *root*."""
+    try:
+        with urllib.request.urlopen(url.rstrip("/") + "/api/runs", timeout=timeout) as response:
+            payload = json.loads(response.read())
+    except (OSError, ValueError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    try:
+        served = Path(str(payload.get("root"))).resolve()
+    except OSError:
+        return False
+    return served == Path(root).resolve()
+
+
+def _looks_like_viewer(pid: int) -> bool | None:
+    """Best-effort guard against signalling a recycled PID.
+
+    ``None`` means the command line could not be inspected (for example ``ps``
+    is missing or restricted), so the caller must fall back to probing the
+    recorded URL.
+    """
+    try:
+        result = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    command = result.stdout.lower()
+    return "khorek" in command and "traces" in command
+
+
+def _spawn(
+    root: Path,
+    *,
+    host: str,
+    port: int,
+    open_browser: bool,
+) -> subprocess.Popen[bytes] | None:
+    command = [
+        sys.executable,
+        "-m",
+        "khorek",
+        "traces",
+        "--trace-dir",
+        str(root),
+        "--host",
+        host,
+        "--port",
+        str(port),
+    ]
+    if not open_browser:
+        command.append("--no-open")
+    try:
+        return subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError as exc:
+        print(f"khorek: cannot start trace viewer: {exc}", file=sys.stderr)
+        return None
+
+
+def _wait_for_server(
+    process: subprocess.Popen[bytes],
+    root: Path,
+    *,
+    wait: float,
+) -> ServerInfo | None:
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        info = read_server_info(root)
+        if info is not None and info.pid == process.pid and _probe(info.url, root):
+            return info
+        if process.poll() is not None:
+            return None
+        time.sleep(0.05)
+    return None
+
+
+def _read_asset(name: str) -> bytes:
+    return (_WEB_DIR / name).read_bytes()
+
+
+def _json_response(handler: BaseHTTPRequestHandler, payload: object, status: int = 200) -> None:
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    handler.send_response(status)
+    handler.send_header("Content-Type", "application/json; charset=utf-8")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.send_header("Cache-Control", "no-store")
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+def _error(handler: BaseHTTPRequestHandler, status: int, message: str) -> None:
+    _json_response(handler, {"error": message}, status=status)
 
 
 __all__ = [

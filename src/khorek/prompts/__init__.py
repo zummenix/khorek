@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-_PROMPT_DIR = Path(__file__).parent
-
 
 def default_prompt(name: str) -> str:
     """Load a bundled prompt file (``aspect``, ``aspect_revalidate``,
@@ -13,5 +11,7 @@ def default_prompt(name: str) -> str:
     path = _PROMPT_DIR / f"{name}.md"
     return path.read_text(encoding="utf-8")
 
+
+_PROMPT_DIR = Path(__file__).parent
 
 __all__ = ["default_prompt"]

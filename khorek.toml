@@ -1,7 +1,6 @@
 [llm]
 base_url = "http://127.0.0.1:11434/v1"
 model = "inkling-2-mini:26b-a5b-nvfp4"
-temperature = 0.2
 call_timeout = 3600
 # Hard output cap (Ollama: num_predict). Even a stuck thinking model
 # now stops with finish_reason=length instead of running to the timeout.
@@ -10,26 +9,23 @@ max_tokens = 16000
 [observe]
 # Record every model request/response for `khorek traces`.
 enabled = true
-keep_runs = 50
+keep_runs = 10
 
 [defaults]
-max_issues_per_file = 3
+max_issues_per_file = 10
 max_file_bytes = 200000
 max_prompt_bytes = 400000
 max_tool_output_bytes = 16000
 max_cycles = 25
 
 [agents.aspect]
-reasoning_effort = "low"
 max_handoffs = 3
 max_tool_calls = 20
 
 [agents.explorer]
-reasoning_effort = "low"
 max_tool_calls = 20
 
 [agents.fixer]
-reasoning_effort = "low"
 max_attempts = 5
 max_tool_calls = 20
 
@@ -37,7 +33,6 @@ max_tool_calls = 20
 reasoning_effort = "none"
 
 [agents.reviewer]
-reasoning_effort = "low"
 max_handoffs = 2
 max_tool_calls = 20
 
@@ -79,3 +74,12 @@ that are missing or under-documented, and do not report wording or style
 preferences. Assume the code is correct."""
 files = ["README.md", "docs/*.md", "AGENTS.md"]
 max_issues_per_file = 2
+
+[[aspects]]
+id = "public-items-first"
+prompt = """
+Public items should come first in a file. Report one issue per file, so the
+Fixer agent reorganizes the whole file.
+"""
+files = ["src/**/*.py"]
+

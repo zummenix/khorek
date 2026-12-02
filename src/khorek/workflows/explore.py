@@ -22,8 +22,6 @@ from khorek.files import enumerate_files, read_text_file, sha256_file
 from khorek.llm import AgentError
 from khorek.report import ExploreStats
 
-_SEVERITIES = frozenset({"low", "medium", "high"})
-
 
 @dataclass(frozen=True)
 class Pair:
@@ -81,6 +79,28 @@ def validate_issues(
         )
     truncated = len(validated) > cap
     return validated[:cap], truncated
+
+
+def run_explore(
+    app: AppContext,
+    limit: int = 0,
+    *,
+    aspect_ids: Collection[str] | None = None,
+) -> ExploreStats:
+    """Run the explore workflow and return its counters.
+
+    ``aspect_ids`` restricts the run to the named aspects (empty/``None``
+    explores every configured aspect).
+    """
+    explore = _Explorer(app)
+    pairs = explore.enumerate_pairs(aspect_ids=aspect_ids)
+    graph = explore.build_graph(pairs, limit)
+    compiled = graph.compile()
+    final = cast(dict[str, Any], compiled.invoke(ExploreState()))
+    return cast(ExploreStats, final["stats"])
+
+
+_SEVERITIES = frozenset({"low", "medium", "high"})
 
 
 class _Explorer:
@@ -267,25 +287,6 @@ class _Explorer:
         graph.add_edge("enumerate", "process")
         graph.add_conditional_edges("process", route, {"process": "process", END: END})
         return graph
-
-
-def run_explore(
-    app: AppContext,
-    limit: int = 0,
-    *,
-    aspect_ids: Collection[str] | None = None,
-) -> ExploreStats:
-    """Run the explore workflow and return its counters.
-
-    ``aspect_ids`` restricts the run to the named aspects (empty/``None``
-    explores every configured aspect).
-    """
-    explore = _Explorer(app)
-    pairs = explore.enumerate_pairs(aspect_ids=aspect_ids)
-    graph = explore.build_graph(pairs, limit)
-    compiled = graph.compile()
-    final = cast(dict[str, Any], compiled.invoke(ExploreState()))
-    return cast(ExploreStats, final["stats"])
 
 
 __all__ = [

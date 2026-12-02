@@ -60,25 +60,6 @@ def report_review_tool() -> Tool:
     )
 
 
-def _user_prompt(issue: Issue, diff: str, verify_status: list[str]) -> str:
-    verify_lines = "\n".join(f"- {cmd} : passed" for cmd in verify_status)
-    return (
-        f"Issue #{issue.id} (aspect: {issue.aspect_id}, severity: {issue.severity})\n"
-        f"File: {issue.path}\n"
-        "\n"
-        "Issue description:\n"
-        f"{issue.description.strip()}\n"
-        "\n"
-        "Verification status (all configured commands passed):\n"
-        f"{verify_lines}\n"
-        "\n"
-        "Diff of the fixer's changes (line numbers refer to the post-fix file):\n"
-        f"{diff}\n"
-        "\n"
-        "Review this change. Call report_review(approved, summary)."
-    )
-
-
 class ReviewerAgent:
     """Runs one bounded, read-only Reviewer round for one verified fix."""
 
@@ -113,6 +94,25 @@ class ReviewerAgent:
             reasoning_effort=self._config.reasoning_effort,
         ).data_of(ReviewReport)
         return ReviewOutcome(approved=data.approved, summary=data.summary.strip())
+
+
+def _user_prompt(issue: Issue, diff: str, verify_status: list[str]) -> str:
+    verify_lines = "\n".join(f"- {cmd} : passed" for cmd in verify_status)
+    return (
+        f"Issue #{issue.id} (aspect: {issue.aspect_id}, severity: {issue.severity})\n"
+        f"File: {issue.path}\n"
+        "\n"
+        "Issue description:\n"
+        f"{issue.description.strip()}\n"
+        "\n"
+        "Verification status (all configured commands passed):\n"
+        f"{verify_lines}\n"
+        "\n"
+        "Diff of the fixer's changes (line numbers refer to the post-fix file):\n"
+        f"{diff}\n"
+        "\n"
+        "Review this change. Call report_review(approved, summary)."
+    )
 
 
 __all__ = [

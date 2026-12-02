@@ -30,63 +30,9 @@ TRACE_ENV = "KHOREK_TRACE"
 TRACE_DIR_ENV = "KHOREK_TRACE_DIR"
 
 
-def _now() -> str:
-    return datetime.now(UTC).isoformat(timespec="milliseconds")
-
-
-def _json_default(value: object) -> str:
-    if isinstance(value, (Path, bytes)):
-        return str(value)
-    if isinstance(value, Exception):
-        return f"{type(value).__name__}: {value}"
-    return repr(value)
-
-
-def _jsonable(value: Any) -> Any:
-    """Force *value* through JSON so the event line can never fail to encode."""
-    try:
-        json.dumps(value, ensure_ascii=False, default=_json_default)
-    except (TypeError, ValueError):
-        return _json_default(value)
-    return value
-
-
-def _parse_bool(raw: str) -> bool | None:
-    normalized = raw.strip().lower()
-    if normalized in {"1", "true", "yes", "on"}:
-        return True
-    if normalized in {"0", "false", "no", "off"}:
-        return False
-    return None
-
-
 def trace_dir_for(db_path: Path) -> Path:
     """Default trace root for a database: ``<db>.traces`` next to the DB."""
     return db_path.with_name(db_path.name + ".traces")
-
-
-def _enabled_from_env(default: bool) -> bool:
-    raw = os.environ.get(TRACE_ENV)
-    if raw is None:
-        return default
-    parsed = _parse_bool(raw)
-    return default if parsed is None else parsed
-
-
-def _directory_from_env(default: Path) -> Path:
-    raw = os.environ.get(TRACE_DIR_ENV)
-    if raw is None or not raw.strip():
-        return default
-    return Path(raw).expanduser().resolve()
-
-
-def _thinking_of(message: dict[str, Any]) -> str:
-    parts: list[str] = []
-    for key in ("thinking", "reasoning", "reasoning_content"):
-        value = message.get(key)
-        if isinstance(value, str) and value:
-            parts.append(value)
-    return "".join(parts)
 
 
 def message_summary(message: dict[str, Any]) -> dict[str, Any]:
@@ -529,6 +475,60 @@ class TraceStore:
 
     def events_since(self, run_id: str, since: int) -> list[dict[str, Any]]:
         return [event for event in self.events(run_id) if int(event.get("seq", 0)) > since]
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+
+def _json_default(value: object) -> str:
+    if isinstance(value, (Path, bytes)):
+        return str(value)
+    if isinstance(value, Exception):
+        return f"{type(value).__name__}: {value}"
+    return repr(value)
+
+
+def _jsonable(value: Any) -> Any:
+    """Force *value* through JSON so the event line can never fail to encode."""
+    try:
+        json.dumps(value, ensure_ascii=False, default=_json_default)
+    except (TypeError, ValueError):
+        return _json_default(value)
+    return value
+
+
+def _parse_bool(raw: str) -> bool | None:
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    return None
+
+
+def _enabled_from_env(default: bool) -> bool:
+    raw = os.environ.get(TRACE_ENV)
+    if raw is None:
+        return default
+    parsed = _parse_bool(raw)
+    return default if parsed is None else parsed
+
+
+def _directory_from_env(default: Path) -> Path:
+    raw = os.environ.get(TRACE_DIR_ENV)
+    if raw is None or not raw.strip():
+        return default
+    return Path(raw).expanduser().resolve()
+
+
+def _thinking_of(message: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for key in ("thinking", "reasoning", "reasoning_content"):
+        value = message.get(key)
+        if isinstance(value, str) and value:
+            parts.append(value)
+    return "".join(parts)
 
 
 __all__ = [

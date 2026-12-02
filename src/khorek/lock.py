@@ -78,27 +78,6 @@ class RunLock:
         self.release()
 
 
-def _read_payload(handle: TextIO) -> tuple[int | None, str | None]:
-    pid: int | None = None
-    started_at: str | None = None
-    try:
-        handle.seek(0)
-        for line in handle.read().splitlines():
-            key, separator, value = line.partition("=")
-            if not separator:
-                continue
-            if key.strip() == "pid":
-                try:
-                    pid = int(value.strip())
-                except ValueError:
-                    pid = None
-            elif key.strip() == "started_at":
-                started_at = value.strip() or None
-    except (OSError, ValueError):
-        pass
-    return pid, started_at
-
-
 @contextmanager
 def acquire(db_path: Path) -> Generator[RunLock, None, None]:
     """Take a non-blocking exclusive lock on ``<db>.lock``.
@@ -145,6 +124,27 @@ def acquire(db_path: Path) -> Generator[RunLock, None, None]:
         if not handle.closed:
             handle.close()
         raise
+
+
+def _read_payload(handle: TextIO) -> tuple[int | None, str | None]:
+    pid: int | None = None
+    started_at: str | None = None
+    try:
+        handle.seek(0)
+        for line in handle.read().splitlines():
+            key, separator, value = line.partition("=")
+            if not separator:
+                continue
+            if key.strip() == "pid":
+                try:
+                    pid = int(value.strip())
+                except ValueError:
+                    pid = None
+            elif key.strip() == "started_at":
+                started_at = value.strip() or None
+    except (OSError, ValueError):
+        pass
+    return pid, started_at
 
 
 __all__ = ["LockError", "LockHeld", "RunLock", "acquire", "lock_path_for"]

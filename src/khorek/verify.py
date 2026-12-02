@@ -50,18 +50,6 @@ def output_tail(text: str, limit: int = FAILURE_OUTPUT_TAIL_CHARS) -> str:
     return text[-limit:].lstrip("\n").strip()
 
 
-def _combine(stdout: str | bytes | None, stderr: str | bytes | None) -> str:
-    parts: list[str] = []
-    for stream in (stdout, stderr):
-        if stream is None:
-            continue
-        if isinstance(stream, bytes):
-            parts.append(stream.decode("utf-8", errors="replace"))
-        else:
-            parts.append(stream)
-    return "".join(parts)
-
-
 def run_commands(project_root: Path, commands: Sequence[VerifyCommand]) -> VerifyResult:
     """Run *commands* in order, stopping at the first failure."""
     for command in commands:
@@ -104,6 +92,18 @@ def run_commands(project_root: Path, commands: Sequence[VerifyCommand]) -> Verif
                 ),
             )
     return VerifyResult(passed=True)
+
+
+def _combine(stdout: str | bytes | None, stderr: str | bytes | None) -> str:
+    parts: list[str] = []
+    for stream in (stdout, stderr):
+        if stream is None:
+            continue
+        if isinstance(stream, bytes):
+            parts.append(stream.decode("utf-8", errors="replace"))
+        else:
+            parts.append(stream)
+    return "".join(parts)
 
 
 __all__ = [

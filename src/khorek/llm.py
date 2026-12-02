@@ -70,9 +70,6 @@ class Tool:
     handler: ToolHandler | None = None
 
 
-M = TypeVar("M", bound=BaseModel)
-
-
 @dataclass
 class AgentResult:
     """Final result of an agent loop."""
@@ -85,29 +82,6 @@ class AgentResult:
         if not isinstance(self.data, model):
             raise TypeError(f"agent returned {type(self.data).__name__}, expected {model.__name__}")
         return self.data
-
-
-@dataclass(frozen=True)
-class _ToolCall:
-    call_id: str
-    name: str
-    arguments: Any
-
-
-@dataclass
-class _AgentState:
-    steps: int = 0
-    requests: int = 0
-    tool_calls_used: int = 0
-    repairs: int = 0
-    last_signature: str | None = None
-    signature_counts: dict[str, int] = field(default_factory=dict)
-    consecutive_text: int = 0
-
-
-@dataclass(frozen=True)
-class _ToolOutcome:
-    data: BaseModel
 
 
 class LLMClient:
@@ -660,6 +634,32 @@ class LLMClient:
                 "prompt_budget",
                 f"prompt is {size} bytes, over max_prompt_bytes={self.max_prompt_bytes}",
             )
+
+
+M = TypeVar("M", bound=BaseModel)
+
+
+@dataclass(frozen=True)
+class _ToolCall:
+    call_id: str
+    name: str
+    arguments: Any
+
+
+@dataclass
+class _AgentState:
+    steps: int = 0
+    requests: int = 0
+    tool_calls_used: int = 0
+    repairs: int = 0
+    last_signature: str | None = None
+    signature_counts: dict[str, int] = field(default_factory=dict)
+    consecutive_text: int = 0
+
+
+@dataclass(frozen=True)
+class _ToolOutcome:
+    data: BaseModel
 
 
 # -- message helpers ---------------------------------------------------
