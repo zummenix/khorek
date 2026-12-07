@@ -128,6 +128,7 @@ def edit_file_tool(root: Path, snapshotter: Snapshotter, max_tool_output_bytes: 
             "additionalProperties": False,
         },
         handler=handler,
+        writes_files=True,
     )
 
 
@@ -186,6 +187,7 @@ def write_file_tool(root: Path, snapshotter: Snapshotter, max_tool_output_bytes:
             "additionalProperties": False,
         },
         handler=handler,
+        writes_files=True,
     )
 
 

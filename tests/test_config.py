@@ -6,13 +6,13 @@ from pathlib import Path
 
 import pytest
 
-from khorek.config import ConfigError, load_config
+from khorek.config import ConfigError, LLMConfig, load_config, resolve_api_key
 from tests.conftest import make_project, write_config
 
 
 def test_minimal_config_applies_documented_defaults(project) -> None:
     config = load_config(project.root)
-    assert config.llm.base_url == "http://model.test/v1"
+    assert config.llm.base_url == "http://127.0.0.1:11434/v1"
     assert config.llm.model == "fake-model"
     assert config.defaults.max_issues_per_file == 3
     assert config.defaults.max_prompt_bytes == 400_000
@@ -236,3 +236,174 @@ def test_observe_defaults_to_disabled(project) -> None:
     assert config.observe.enabled is False
     assert config.observe.directory == ""
     assert config.observe.keep_runs == 30
+
+
+# -- temperature: omittable ---------------------------------------------
+
+
+def _write_minimal_config(root: Path, llm_lines: str) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "khorek.toml").write_text(
+        f'[llm]\nbase_url = "http://model.test/v1"\nmodel = "fake-model"\n{llm_lines}',
+        encoding="utf-8",
+    )
+    return root
+
+
+def test_temperature_absent_defaults_to_none(tmp_path: Path) -> None:
+    root = _write_minimal_config(tmp_path / "project", "")
+    config = load_config(root)
+    assert config.llm.temperature is None
+
+
+def test_temperature_explicit_value(tmp_path: Path) -> None:
+    project = make_project(
+        tmp_path / "project",
+        llm={"temperature": 0.5},
+    )
+    config = load_config(project.root)
+    assert config.llm.temperature == 0.5
+
+
+def test_env_temperature_empty_means_omit(project, monkeypatch) -> None:
+    monkeypatch.setenv("KHOREK_LLM_TEMPERATURE", "")
+    config = load_config(project.root)
+    assert config.llm.temperature is None
+
+
+# -- api_key_env ----------------------------------------------------------
+
+
+def test_api_key_env_absent_is_none(project) -> None:
+    config = load_config(project.root)
+    assert config.llm.api_key_env is None
+
+
+def test_api_key_env_loads_when_var_is_set(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("KHOREK_TEST_API_KEY_VAR", "sk-test-secret")
+    project = make_project(
+        tmp_path / "project",
+        llm={"api_key_env": "KHOREK_TEST_API_KEY_VAR"},
+    )
+    config = load_config(project.root)
+    assert config.llm.api_key_env == "KHOREK_TEST_API_KEY_VAR"
+
+
+def test_api_key_env_missing_var_fails_at_load(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("KHOREK_TEST_MISSING_KEY_VAR", raising=False)
+    project = make_project(
+        tmp_path / "project",
+        llm={"api_key_env": "KHOREK_TEST_MISSING_KEY_VAR"},
+    )
+    with pytest.raises(ConfigError, match="KHOREK_TEST_MISSING_KEY_VAR"):
+        load_config(project.root)
+
+
+def test_api_key_env_empty_string_means_none(tmp_path: Path) -> None:
+    project = make_project(
+        tmp_path / "project",
+        llm={"api_key_env": "  "},
+    )
+    config = load_config(project.root)
+    assert config.llm.api_key_env is None
+
+
+def test_api_key_env_rejects_non_identifier(tmp_path: Path) -> None:
+    project = make_project(
+        tmp_path / "project",
+        llm={"api_key_env": "not a name!"},
+    )
+    with pytest.raises(ConfigError, match="api_key_env"):
+        load_config(project.root)
+
+
+def test_api_key_env_rejects_non_identifier_without_echoing_value(tmp_path: Path) -> None:
+    """A pasted API key must not be echoed back in the validation error."""
+    project = make_project(
+        tmp_path / "project",
+        llm={"api_key_env": "sk-pasted-real-key"},
+    )
+    with pytest.raises(ConfigError) as exc_info:
+        load_config(project.root)
+    message = str(exc_info.value)
+    assert "api_key_env" in message
+    assert "sk-pasted-real-key" not in message
+
+
+def test_load_config_skips_credential_check_when_not_required(tmp_path: Path, monkeypatch) -> None:
+    """Offline commands pass require_credentials=False; model workflows still check."""
+    monkeypatch.delenv("KHOREK_TEST_MISSING_KEY_VAR", raising=False)
+    project = make_project(
+        tmp_path / "project",
+        llm={"api_key_env": "KHOREK_TEST_MISSING_KEY_VAR"},
+    )
+    config = load_config(project.root, require_credentials=False)
+    assert config.llm.api_key_env == "KHOREK_TEST_MISSING_KEY_VAR"
+    # The default (model workflows) still fails fast on a missing key.
+    with pytest.raises(ConfigError, match="KHOREK_TEST_MISSING_KEY_VAR"):
+        load_config(project.root)
+
+
+def test_resolve_api_key_uses_env_var(monkeypatch) -> None:
+    monkeypatch.setenv("KHOREK_TEST_API_KEY_VAR", "sk-from-file")
+    config = LLMConfig(
+        base_url="http://model.test/v1",
+        model="fake-model",
+        api_key_env="KHOREK_TEST_API_KEY_VAR",
+    )
+    assert resolve_api_key(config) == "sk-from-file"
+
+
+def test_resolve_api_key_none_when_unconfigured(monkeypatch) -> None:
+    config = LLMConfig(base_url="http://model.test/v1", model="fake-model")
+    assert resolve_api_key(config) is None
+
+
+def test_resolve_api_key_raises_when_var_missing(monkeypatch) -> None:
+    monkeypatch.delenv("KHOREK_TEST_MISSING_KEY_VAR", raising=False)
+    config = LLMConfig(
+        base_url="http://model.test/v1",
+        model="fake-model",
+        api_key_env="KHOREK_TEST_MISSING_KEY_VAR",
+    )
+    with pytest.raises(ConfigError, match="KHOREK_TEST_MISSING_KEY_VAR"):
+        resolve_api_key(config)
+
+
+def test_non_ascii_key_value_fails_at_load(tmp_path: Path, monkeypatch) -> None:
+    """A key HTTPX cannot encode as a header fails fast, naming the var only."""
+    monkeypatch.setenv("KHOREK_TEST_NON_ASCII_KEY", "sk-ключ-secret")
+    project = make_project(
+        tmp_path / "project",
+        llm={"api_key_env": "KHOREK_TEST_NON_ASCII_KEY"},
+    )
+    with pytest.raises(ConfigError) as exc_info:
+        load_config(project.root)
+    message = str(exc_info.value)
+    assert "KHOREK_TEST_NON_ASCII_KEY" in message  # the variable name is reported
+    assert "sk-ключ-secret" not in message  # the value never is
+
+
+def test_resolve_api_key_rejects_non_ascii_value(monkeypatch) -> None:
+    monkeypatch.setenv("KHOREK_TEST_NON_ASCII_KEY", "sk-ключ-secret")
+    config = LLMConfig(
+        base_url="http://model.test/v1",
+        model="fake-model",
+        api_key_env="KHOREK_TEST_NON_ASCII_KEY",
+    )
+    with pytest.raises(ConfigError) as exc_info:
+        resolve_api_key(config)
+    message = str(exc_info.value)
+    assert "KHOREK_TEST_NON_ASCII_KEY" in message
+    assert "sk-ключ-secret" not in message
+
+
+def test_ascii_key_value_resolves(monkeypatch) -> None:
+    """The ASCII check does not reject ordinary keys."""
+    monkeypatch.setenv("KHOREK_TEST_ASCII_KEY", "sk-ascii-123")
+    config = LLMConfig(
+        base_url="http://model.test/v1",
+        model="fake-model",
+        api_key_env="KHOREK_TEST_ASCII_KEY",
+    )
+    assert resolve_api_key(config) == "sk-ascii-123"

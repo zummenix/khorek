@@ -10,12 +10,14 @@ or alter them.
 
 from __future__ import annotations
 
+import os
 import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from khorek.config import VerifyCommand
+from khorek.redact import redact_json_text
 
 FAILURE_OUTPUT_TAIL_CHARS = 4000
 
@@ -50,9 +52,27 @@ def output_tail(text: str, limit: int = FAILURE_OUTPUT_TAIL_CHARS) -> str:
     return text[-limit:].lstrip("\n").strip()
 
 
-def run_commands(project_root: Path, commands: Sequence[VerifyCommand]) -> VerifyResult:
-    """Run *commands* in order, stopping at the first failure."""
+def run_commands(
+    project_root: Path,
+    commands: Sequence[VerifyCommand],
+    *,
+    api_key_env: str | None = None,
+    api_key: str | None = None,
+) -> VerifyResult:
+    """Run *commands* in order, stopping at the first failure.
+
+    The environment variable named by *api_key_env* (the configured
+    credential source) is removed from every command's environment unless
+    that command sets ``keep_api_key_env = true``.  ``api_key`` (the
+    resolved key value) is redacted from failure and timeout output before
+    the tail is taken, so a command that echoes the key cannot leak it into
+    the verifier prompt, the console, or the issue's saved error.
+    ``api_key_env=None`` (no key configured) changes nothing.
+    """
     for command in commands:
+        env: dict[str, str] | None = None
+        if api_key_env is not None and not command.keep_api_key_env:
+            env = {key: value for key, value in os.environ.items() if key != api_key_env}
         try:
             completed = subprocess.run(
                 command.cmd,
@@ -61,9 +81,10 @@ def run_commands(project_root: Path, commands: Sequence[VerifyCommand]) -> Verif
                 capture_output=True,
                 text=True,
                 timeout=command.timeout,
+                env=env,
             )
         except subprocess.TimeoutExpired as exc:
-            partial = _combine(exc.stdout, exc.stderr)
+            partial = _redact_key(_combine(exc.stdout, exc.stderr), api_key)
             note = f"command timed out after {command.timeout:g}s"
             tail = output_tail(f"{partial}\n{note}" if partial else note)
             return VerifyResult(
@@ -80,7 +101,8 @@ def run_commands(project_root: Path, commands: Sequence[VerifyCommand]) -> Verif
             )
 
         if completed.returncode != 0:
-            tail = output_tail(_combine(completed.stdout, completed.stderr))
+            combined = _redact_key(_combine(completed.stdout, completed.stderr), api_key)
+            tail = output_tail(combined)
             return VerifyResult(
                 passed=False,
                 failures=(
@@ -92,6 +114,15 @@ def run_commands(project_root: Path, commands: Sequence[VerifyCommand]) -> Verif
                 ),
             )
     return VerifyResult(passed=True)
+
+
+def _redact_key(text: str, api_key: str | None) -> str:
+    """Remove the resolved API key from command output before it is tailed.
+
+    Output may be a JSON error log where escaping changes the key's
+    representation, so the redaction decodes JSON string values too.
+    """
+    return redact_json_text(text, api_key)
 
 
 def _combine(stdout: str | bytes | None, stderr: str | bytes | None) -> str:

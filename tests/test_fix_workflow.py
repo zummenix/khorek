@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
+import httpx
+
+from khorek.cli import main
 from khorek.db import Database
 from khorek.files import sha256_file
 from khorek.trace import TraceStore
@@ -1371,6 +1375,87 @@ def test_revalidation_gone_drains_a_sibling_aspect(tmp_path: Path, capsys) -> No
     assert "1 resolved" in output
 
 
+def test_revalidation_auth_error_runs_drain_cleanup_then_aborts(tmp_path: Path, capsys) -> None:
+    """A 401 during sibling revalidation must not strand a drained truncated pair.
+
+    The drained-pair cleanup still runs (the truncated state row is removed),
+    and only then does the auth error abort the run.
+    """
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "alpha = 1\n"},
+        aspects=[
+            {"id": "comments", "prompt": "Find bad comments.", "files": ["src/"]},
+            {"id": "naming", "prompt": "Find bad names.", "files": ["src/"]},
+        ],
+        verify=TRUE_VERIFY,
+    )
+    # comments was explored in "truncated" state and its only issue is about to
+    # be fixed.  The sibling naming aspect still has an open issue, so
+    # revalidation runs for it and fails with an auth error.
+    seed_state(project, aspect_id="comments", outcome="truncated")
+    seed_state(project, aspect_id="naming", outcome="issues")
+    seed_issue(project, aspect_id="comments", description="bad comment")
+    seed_issue(project, aspect_id="naming", description="bad name")
+
+    fake = FakeModel(
+        [
+            edit("alpha = 1", "alpha = 2"),
+            fix_report("fixed comment"),
+            review(True, "good"),
+        ]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/chat/completions"):
+            try:
+                body = json.loads(request.content)
+            except (ValueError, TypeError):
+                body = {}
+            tool_names = {
+                tool.get("function", {}).get("name")
+                for tool in body.get("tools", [])
+                if isinstance(tool, dict)
+            }
+            if "report_revalidation" in tool_names:
+                return httpx.Response(401, json={"error": "unauthorized"})
+        return fake._handle(request)
+
+    exit_code = main(
+        [
+            "fix",
+            "--project-root",
+            str(project.root),
+            "--db",
+            str(project.db_path),
+            "--aspect",
+            "comments",
+            "--limit",
+            "1",
+        ],
+        transport=httpx.MockTransport(handler),
+    )
+
+    # The auth error aborted the run ...
+    assert exit_code == 2
+    captured = capsys.readouterr()
+    assert "model call failed" in captured.err
+    assert "401" in captured.err
+    # ... but the completed fix was reported first: the user is told the
+    # verified fix was kept, not just the fatal error.
+    assert "fix #1 comments src/a.py: fixed" in captured.out
+    # ... and the drained-pair cleanup still ran: comments's truncated state row
+    # is gone, so the next explore re-explores the pair instead of skipping it
+    # behind a matching file hash.
+    assert state(project, aspect="comments") is None
+    # The sibling naming pair is untouched: its issue is still open and its
+    # state row advanced to the post-fix hash with its outcome preserved.
+    naming_state = state(project, aspect="naming")
+    assert naming_state is not None
+    assert naming_state.outcome == "issues"
+    assert [issue.aspect_id for issue in issues(project)] == ["naming"]
+
+
 def test_revalidation_does_not_consume_the_attempt_budget(tmp_path: Path) -> None:
     """A revalidation model call is free of the `--limit` attempt budget."""
     project = make_project(
@@ -1466,3 +1551,125 @@ def test_issues_list_shows_refreshed_lines_after_revalidation(tmp_path: Path, ca
     output = capsys.readouterr().out
     assert "src/a.py:4" in output
     assert str(second) in output
+
+
+# -- auth abort: partial fixes are rolled back -----------------------------
+
+
+def _completion(message: dict[str, object], model: str = "fake-model") -> dict[str, object]:
+    return {
+        "id": "chatcmpl-fake",
+        "object": "chat.completion",
+        "created": 0,
+        "model": model,
+        "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls"}],
+    }
+
+
+def _auth_handler(*, key: str, first_message: dict[str, object], second_message=None):
+    """A transport that serves the scripted messages, then a 401."""
+    chat_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal chat_calls
+        if request.method == "GET" and request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"object": "list", "data": []})
+        chat_calls += 1
+        if chat_calls == 1:
+            return httpx.Response(200, json=_completion(first_message))
+        if second_message is not None and chat_calls == 2:
+            return httpx.Response(200, json=_completion(second_message))
+        return httpx.Response(401, json={"error": f"bad key: {key}"})
+
+    return handler
+
+
+def test_auth_abort_during_fix_restores_partial_fix(tmp_path: Path, capsys, monkeypatch) -> None:
+    monkeypatch.setenv("KHOREK_TEST_AUTH_KEY", "sk-secret")
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "# wrong\nvalue = 1\n"},
+        verify=TRUE_VERIFY,
+        llm={"api_key_env": "KHOREK_TEST_AUTH_KEY"},
+    )
+    seed_state(project, outcome="issues")
+    seed_issue(project, description="comment contradicts the code", line_start=1, line_end=1)
+    handler = _auth_handler(
+        key="sk-secret",
+        first_message=edit("# wrong", "# right"),
+    )
+
+    assert (
+        main(
+            ["fix", "--project-root", str(project.root), "--db", str(project.db_path)],
+            transport=httpx.MockTransport(handler),
+        )
+        == 2
+    )
+    # The partial fix was rolled back, the issue stays open, and the key never
+    # reaches the output.
+    assert project.read("src/a.py") == "# wrong\nvalue = 1\n"
+    assert len(issues(project)) == 1
+    captured = capsys.readouterr()
+    assert "401" in captured.err
+    assert "sk-secret" not in captured.err
+    assert "sk-secret" not in captured.out
+
+
+def test_auth_abort_during_verify_restores_partial_fix(tmp_path: Path, capsys, monkeypatch) -> None:
+    monkeypatch.setenv("KHOREK_TEST_AUTH_KEY", "sk-secret")
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "# wrong\nvalue = 1\n"},
+        verify=[{"cmd": "false", "timeout": 10}],
+        llm={"api_key_env": "KHOREK_TEST_AUTH_KEY"},
+    )
+    seed_state(project, outcome="issues")
+    seed_issue(project, description="comment contradicts the code", line_start=1, line_end=1)
+    handler = _auth_handler(
+        key="sk-secret",
+        first_message=edit("# wrong", "# right"),
+        second_message=fix_report("corrected the comment"),
+    )
+
+    assert (
+        main(
+            ["fix", "--project-root", str(project.root), "--db", str(project.db_path)],
+            transport=httpx.MockTransport(handler),
+        )
+        == 2
+    )
+    assert project.read("src/a.py") == "# wrong\nvalue = 1\n"
+    assert len(issues(project)) == 1
+    captured = capsys.readouterr()
+    assert "sk-secret" not in captured.err
+
+
+def test_auth_abort_during_review_restores_partial_fix(tmp_path: Path, capsys, monkeypatch) -> None:
+    monkeypatch.setenv("KHOREK_TEST_AUTH_KEY", "sk-secret")
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "# wrong\nvalue = 1\n"},
+        verify=TRUE_VERIFY,
+        llm={"api_key_env": "KHOREK_TEST_AUTH_KEY"},
+    )
+    seed_state(project, outcome="issues")
+    seed_issue(project, description="comment contradicts the code", line_start=1, line_end=1)
+    handler = _auth_handler(
+        key="sk-secret",
+        first_message=edit("# wrong", "# right"),
+        second_message=fix_report("corrected the comment"),
+    )
+
+    assert (
+        main(
+            ["fix", "--project-root", str(project.root), "--db", str(project.db_path)],
+            transport=httpx.MockTransport(handler),
+        )
+        == 2
+    )
+    # The fixer's change (and the passing verification) never reached disk.
+    assert project.read("src/a.py") == "# wrong\nvalue = 1\n"
+    assert len(issues(project)) == 1
+    captured = capsys.readouterr()
+    assert "sk-secret" not in captured.err

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 
@@ -14,8 +16,8 @@ def python(code: str) -> str:
     return f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
 
 
-def command(cmd: str, timeout: float = 10.0) -> VerifyCommand:
-    return VerifyCommand(cmd=cmd, timeout=timeout)
+def command(cmd: str, timeout: float = 10.0, *, keep_api_key_env: bool = False) -> VerifyCommand:
+    return VerifyCommand(cmd=cmd, timeout=timeout, keep_api_key_env=keep_api_key_env)
 
 
 def test_all_commands_pass(tmp_path: Path) -> None:
@@ -76,3 +78,172 @@ def test_output_tail_short_text_is_stripped_and_long_text_is_cut() -> None:
     tail = output_tail(long_text)
     assert len(tail) == FAILURE_OUTPUT_TAIL_CHARS
     assert tail == long_text[-FAILURE_OUTPUT_TAIL_CHARS:]
+
+
+# -- credential environment stripping -------------------------------------
+
+
+def _env_probe(tmp_path: Path, marker: Path, var: str) -> str:
+    """A command that writes the value of *var* (or '') to *marker*."""
+    return python(
+        "import os; from pathlib import Path; "
+        f"Path({str(marker)!r}).write_text(os.environ.get({var!r}, ''))"
+    )
+
+
+def test_api_key_env_is_stripped_from_command_environment(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("KHOREK_TEST_VERIFY_KEY", "sk-secret")
+    marker = tmp_path / "seen.txt"
+    result = run_commands(
+        tmp_path,
+        [command(_env_probe(tmp_path, marker, "KHOREK_TEST_VERIFY_KEY"))],
+        api_key_env="KHOREK_TEST_VERIFY_KEY",
+    )
+
+    assert result.passed is True
+    assert marker.read_text() == ""
+
+
+def test_keep_api_key_env_opt_in_keeps_the_credential(tmp_path: Path, monkeypatch) -> None:
+    """keep_api_key_env = true leaves the credential in the environment."""
+    monkeypatch.setenv("KHOREK_TEST_VERIFY_KEY", "sk-secret")
+    marker = tmp_path / "seen.txt"
+    result = run_commands(
+        tmp_path,
+        [
+            command(
+                _env_probe(tmp_path, marker, "KHOREK_TEST_VERIFY_KEY"),
+                keep_api_key_env=True,
+            )
+        ],
+        api_key_env="KHOREK_TEST_VERIFY_KEY",
+        api_key="sk-secret",
+    )
+
+    assert result.passed is True
+    assert marker.read_text() == "sk-secret"
+
+
+def test_stripping_is_per_command(tmp_path: Path, monkeypatch) -> None:
+    """Only the command that opts in keeps the key; the default stays stripped."""
+    monkeypatch.setenv("KHOREK_TEST_VERIFY_KEY", "sk-secret")
+    stripped_marker = tmp_path / "stripped.txt"
+    kept_marker = tmp_path / "kept.txt"
+    result = run_commands(
+        tmp_path,
+        [
+            command(_env_probe(tmp_path, stripped_marker, "KHOREK_TEST_VERIFY_KEY")),
+            command(
+                _env_probe(tmp_path, kept_marker, "KHOREK_TEST_VERIFY_KEY"),
+                keep_api_key_env=True,
+            ),
+        ],
+        api_key_env="KHOREK_TEST_VERIFY_KEY",
+        api_key="sk-secret",
+    )
+
+    assert result.passed is True
+    assert stripped_marker.read_text() == ""
+    assert kept_marker.read_text() == "sk-secret"
+
+
+def test_no_api_key_env_configured_changes_nothing(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("KHOREK_TEST_VERIFY_KEY", "sk-secret")
+    marker = tmp_path / "seen.txt"
+    result = run_commands(
+        tmp_path,
+        [command(_env_probe(tmp_path, marker, "KHOREK_TEST_VERIFY_KEY"))],
+        api_key_env=None,
+    )
+
+    assert result.passed is True
+    assert marker.read_text() == "sk-secret"
+
+
+# -- credential redaction from command output -------------------------------
+
+
+def test_failure_output_is_redacted_before_the_tail(tmp_path: Path) -> None:
+    """A command that echoes the key and fails must not leak it into the tail."""
+    code = "import sys; sys.stdout.write('echo: sk-secret\\n'); sys.exit(1)"
+    result = run_commands(
+        tmp_path,
+        [command(python(code))],
+        api_key_env="KHOREK_TEST_VERIFY_KEY",
+        api_key="sk-secret",
+    )
+
+    assert result.passed is False
+    failure = result.failure
+    assert failure is not None
+    assert "[REDACTED]" in failure.output_tail
+    assert "sk-secret" not in failure.output_tail
+
+
+def test_timeout_output_is_redacted_before_the_tail(tmp_path: Path, monkeypatch) -> None:
+    """A command that echoes the key and times out must not leak it either.
+
+    The subprocess is stubbed: a real 50 ms run is flaky on a loaded runner
+    (the child may not start and flush its output before the deadline).  The
+    real-subprocess timeout path stays covered by
+    ``test_timeout_is_a_failure_without_an_exit_code``.
+    """
+    monkeypatch.setenv("KHOREK_TEST_VERIFY_KEY", "sk-secret")
+
+    def stub_run(*_args: object, **_kwargs: object) -> None:
+        raise subprocess.TimeoutExpired(
+            cmd="stubbed-command",
+            timeout=0.05,
+            output=b"echo: sk-secret\n",
+            stderr=None,
+        )
+
+    monkeypatch.setattr(subprocess, "run", stub_run)
+    result = run_commands(
+        tmp_path,
+        [command(python("import time; time.sleep(5)"), timeout=0.05)],
+        api_key_env="KHOREK_TEST_VERIFY_KEY",
+        api_key="sk-secret",
+    )
+
+    assert result.passed is False
+    failure = result.failure
+    assert failure is not None
+    assert failure.timed_out is True
+    assert "[REDACTED]" in failure.output_tail
+    assert "sk-secret" not in failure.output_tail
+
+
+def test_json_escaped_key_is_redacted_from_failure_output(tmp_path: Path) -> None:
+    """A key carried in JSON-escaped form in command output is still redacted.
+
+    Verifier output may be a JSON error log; a literal-only replacement
+    misses the escaped form and leaks it into the verifier prompt.
+    """
+    key = 'sk-"quoted"-secret'
+    body = json.dumps({"error": f"leaked: {key}"})
+    code = f"import sys; sys.stdout.write({body!r}); sys.exit(1)"
+    result = run_commands(
+        tmp_path,
+        [command(python(code))],
+        api_key_env="KHOREK_TEST_VERIFY_KEY",
+        api_key=key,
+    )
+
+    assert result.passed is False
+    failure = result.failure
+    assert failure is not None
+    assert "[REDACTED]" in failure.output_tail
+    assert key not in failure.output_tail
+    assert "quoted" not in failure.output_tail  # no fragment of the key survives
+
+
+def test_output_without_a_resolved_key_is_unchanged(tmp_path: Path) -> None:
+    """Redaction is a no-op when no key value is known."""
+    code = "import sys; sys.stdout.write('echo: sk-secret\\n'); sys.exit(1)"
+    result = run_commands(tmp_path, [command(python(code))], api_key_env=None, api_key=None)
+
+    assert result.passed is False
+    failure = result.failure
+    assert failure is not None
+    assert "echo: sk-secret" in failure.output_tail

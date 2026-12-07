@@ -9,10 +9,11 @@ section and win over the file.
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 DEFAULT_MAX_ISSUES_PER_FILE = 3
 DEFAULT_MAX_FILE_BYTES = 200_000
@@ -23,7 +24,6 @@ DEFAULT_MAX_HANDOFFS = 3
 DEFAULT_REVIEW_MAX_HANDOFFS = 2
 DEFAULT_MAX_TOOL_CALLS = 20
 DEFAULT_MAX_ATTEMPTS = 3
-DEFAULT_TEMPERATURE = 0.2
 DEFAULT_CALL_TIMEOUT = 600.0
 DEFAULT_MAX_TOKENS = 8192
 DEFAULT_KEEP_TRACES = 30
@@ -38,7 +38,6 @@ ENV_MAX_TOKENS = "KHOREK_LLM_MAX_TOKENS"
 ENV_REASONING_EFFORT = "KHOREK_LLM_REASONING_EFFORT"
 
 _PARSED_OVERRIDES = (
-    (ENV_TEMPERATURE, "temperature", float, "a number"),
     (ENV_CALL_TIMEOUT, "call_timeout", float, "a number"),
     (ENV_MAX_TOKENS, "max_tokens", int, "an integer"),
 )
@@ -59,7 +58,7 @@ class LLMConfig(_StrictModel):
 
     base_url: str = Field(min_length=1)
     model: str = Field(min_length=1)
-    temperature: float = Field(default=DEFAULT_TEMPERATURE, ge=0.0, le=2.0)
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     call_timeout: float = Field(default=DEFAULT_CALL_TIMEOUT, gt=0.0)
     max_tokens: int = Field(default=DEFAULT_MAX_TOKENS, ge=0)
     # Reasoning level passed to the model ("none", "low", "medium", "high", ...).
@@ -67,6 +66,30 @@ class LLMConfig(_StrictModel):
     # them through unchecked so any value the endpoint accepts works.
     # ``None`` omits the field entirely, leaving the model's own default.
     reasoning_effort: str | None = None
+    # Name of the environment variable holding the API key for cloud endpoints
+    # (e.g. "OPENAI_API_KEY").  The key itself never lives in the config file;
+    # it is resolved at request time (see :func:`resolve_api_key`).  ``None``
+    # means no key is sent at all (a local endpoint, e.g. Ollama).
+    api_key_env: str | None = None
+
+    @field_validator("api_key_env", mode="before")
+    @classmethod
+    def _normalize_api_key_env(cls, value: object) -> object:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            return value  # let the type error surface
+        stripped = value.strip()
+        if not stripped:
+            return None
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", stripped):
+            # Never echo the rejected value: a user who pastes a real API key
+            # here must not have it printed back to stderr.
+            raise ValueError(
+                "api_key_env must be an environment variable name "
+                "(letters, digits, and underscores; must not start with a digit)"
+            )
+        return stripped
 
 
 class ObserveConfig(_StrictModel):
@@ -143,6 +166,11 @@ class VerifyCommand(_StrictModel):
 
     cmd: str = Field(min_length=1)
     timeout: float = Field(default=DEFAULT_VERIFY_TIMEOUT, gt=0.0)
+    # Verification commands never see the credential environment by default:
+    # the variable named by [llm] api_key_env is stripped from their
+    # environment.  ``keep_api_key_env = true`` keeps the variable (and the
+    # key it names) available to this command.
+    keep_api_key_env: bool = False
 
 
 class AspectConfig(_StrictModel):
@@ -194,8 +222,18 @@ def resolve_config_path(project_root: Path, config_path: Path | None = None) -> 
     return config_path
 
 
-def load_config(project_root: Path, config_path: Path | None = None) -> Config:
-    """Load, validate, and env-override the project configuration."""
+def load_config(
+    project_root: Path,
+    config_path: Path | None = None,
+    *,
+    require_credentials: bool = True,
+) -> Config:
+    """Load, validate, and env-override the project configuration.
+
+    ``require_credentials`` adds the fail-fast check that ``api_key_env``
+    names an available variable.  Offline commands (e.g. ``khorek traces``)
+    pass ``False`` so a missing cloud key never hides their own settings.
+    """
     path = resolve_config_path(project_root, config_path)
     try:
         raw = path.read_bytes()
@@ -216,7 +254,7 @@ def load_config(project_root: Path, config_path: Path | None = None) -> Config:
     except ValidationError as exc:
         raise ConfigError(_format_validation_error(path, exc)) from exc
 
-    return _apply_env_overrides(config, path)
+    return _apply_env_overrides(config, path, require_credentials=require_credentials)
 
 
 def _env_overrides() -> dict[str, object]:
@@ -229,6 +267,18 @@ def _env_overrides() -> dict[str, object]:
     model = os.environ.get(ENV_MODEL)
     if model is not None:
         overrides["model"] = model
+    raw_temperature = os.environ.get(ENV_TEMPERATURE)
+    if raw_temperature is not None:
+        raw_temperature = raw_temperature.strip()
+        if not raw_temperature:
+            overrides["temperature"] = None
+        else:
+            try:
+                overrides["temperature"] = float(raw_temperature)
+            except ValueError as exc:
+                raise ConfigError(
+                    f"{ENV_TEMPERATURE} must be a number, got {raw_temperature!r}"
+                ) from exc
     for env, field, parse, expected in _PARSED_OVERRIDES:
         raw = os.environ.get(env)
         if raw is None:
@@ -252,16 +302,65 @@ def _format_validation_error(path: Path, exc: ValidationError) -> str:
     return f"invalid config {path}: " + "; ".join(details)
 
 
-def _apply_env_overrides(config: Config, path: Path) -> Config:
-    overrides = _env_overrides()
-    if not overrides:
-        return config
-    merged = {**config.llm.model_dump(), **overrides}
+def _check_api_key_value(env_name: str, value: str) -> None:
+    """Fail fast when the key cannot be sent as an HTTP header.
+
+    HTTPX encodes string headers as ASCII, so a non-ASCII value raises an
+    uncaught ``UnicodeEncodeError`` deep inside the request.  The error names
+    the variable only — never the value, which is a credential.
+    """
     try:
-        llm = LLMConfig.model_validate(merged)
-    except ValidationError as exc:
-        raise ConfigError(_format_validation_error(path, exc)) from exc
+        value.encode("ascii")
+    except UnicodeEncodeError:
+        raise ConfigError(
+            f"[llm] api_key_env names {env_name!r}, but its value cannot be sent "
+            "as an HTTP header (ASCII only); set the variable to an ASCII key"
+        ) from None
+
+
+def _check_api_key_env(llm: LLMConfig) -> None:
+    """Fail fast when the named env var is missing or unusable."""
+    env_name = llm.api_key_env
+    if env_name is None:
+        return
+    value = os.environ.get(env_name, "").strip()
+    if not value:
+        raise ConfigError(
+            f"[llm] api_key_env names {env_name!r}, but it is not set or is empty; "
+            f"set it or remove api_key_env"
+        )
+    _check_api_key_value(env_name, value)
+
+
+def _apply_env_overrides(config: Config, path: Path, *, require_credentials: bool = True) -> Config:
+    overrides = _env_overrides()
+    llm = config.llm
+    if overrides:
+        merged = {**llm.model_dump(), **overrides}
+        try:
+            llm = LLMConfig.model_validate(merged)
+        except ValidationError as exc:
+            raise ConfigError(_format_validation_error(path, exc)) from exc
+    if require_credentials:
+        _check_api_key_env(llm)
     return config.model_copy(update={"llm": llm})
+
+
+def resolve_api_key(config: LLMConfig) -> str | None:
+    """Resolve the API key for a client, or ``None`` when none is configured.
+
+    ``api_key_env`` is the only credential source.  Raises :class:`ConfigError`
+    when it names an unset variable or a value that cannot be sent as an HTTP
+    header.
+    """
+    env_name = config.api_key_env
+    if env_name is None:
+        return None
+    value = os.environ.get(env_name, "").strip()
+    if not value:
+        raise ConfigError(f"[llm] api_key_env names {env_name!r}, but it is not set or is empty")
+    _check_api_key_value(env_name, value)
+    return value
 
 
 __all__ = [
@@ -281,5 +380,6 @@ __all__ = [
     "VerifyCommand",
     "VerifierAgentConfig",
     "load_config",
+    "resolve_api_key",
     "resolve_config_path",
 ]

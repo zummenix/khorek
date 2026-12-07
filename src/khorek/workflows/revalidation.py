@@ -85,6 +85,8 @@ class Revalidator:
                 aspect=aspect, path=path, content=content, issues=issues
             )
         except AgentError as exc:
+            if exc.code == "auth":
+                raise
             self.app.reporter.message(
                 f"khorek: revalidation for {aspect.id} {path} failed "
                 f"({exc.code}); its issues are left unchanged"

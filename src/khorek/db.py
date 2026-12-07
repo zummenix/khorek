@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 
 
 class DatabaseError(Exception):
@@ -194,18 +194,29 @@ class Database:
     def _migrate(self, connection: sqlite3.Connection, stored_version: int) -> None:
         """Apply forward migrations from *stored_version* to ``SCHEMA_VERSION``.
 
-        Runs in a single transaction so a failure leaves the database in its
-        previous schema and version stamp.  Only the write-mode caller reaches
-        this; readonly connections never migrate (they may still read a known
-        older schema).
+        Runs in a single explicit transaction so a failure leaves the database
+        in its previous schema and version stamp.  The transaction must be
+        explicit: Python's sqlite3 autocommits DDL outside one, and
+        ``executescript`` implicitly commits pending changes, so either would
+        let a half-applied migration survive a failed version stamp — and a v1
+        stamp over a migrated schema makes the database impossible to migrate
+        on the next open.  Only the write-mode caller reaches this; readonly
+        connections never migrate (they may still read a known older schema).
         """
-        with connection:
+        connection.execute("BEGIN")
+        try:
             if stored_version < 2:
                 self._migrate_v1_to_v2(connection)
+            if stored_version < 3:
+                self._migrate_v2_to_v3(connection)
             connection.execute(
                 "UPDATE meta SET value = ? WHERE key = 'schema_version'",
                 (SCHEMA_VERSION,),
             )
+        except BaseException:
+            connection.rollback()
+            raise
+        connection.commit()
 
     def _migrate_v1_to_v2(self, connection: sqlite3.Connection) -> None:
         """Drop ``issues.sha256`` (the per-issue hash) added in schema v1.
@@ -256,6 +267,16 @@ class Database:
             WHERE name = 'issues'
             """
         )
+
+    def _migrate_v2_to_v3(self, connection: sqlite3.Connection) -> None:
+        """Add the ``trusted_endpoints`` table (the endpoint trust gate).
+
+        The table is also in ``_SCHEMA`` with ``IF NOT EXISTS``, so this is
+        idempotent; the explicit step keeps the migration self-describing.
+        ``execute`` (not ``executescript``) keeps the statement inside the
+        migration transaction — ``executescript`` would implicitly commit it.
+        """
+        connection.execute(_TRUSTED_ENDPOINTS_SCHEMA)
 
     # -- lifecycle -----------------------------------------------------
 
@@ -487,6 +508,31 @@ class Database:
             )
         return cursor.rowcount > 0
 
+    # -- endpoint trust ------------------------------------------------
+
+    def is_endpoint_trusted(self, base_url: str, api_key_env: str) -> bool:
+        """True when this exact ``(base_url, api_key_env)`` pair is trusted.
+
+        Callers normalize first (see :func:`khorek.trust.endpoint_row`):
+        *base_url* with trailing slashes stripped and *api_key_env* as ``''``
+        when unset.
+        """
+        row = self.connection.execute(
+            "SELECT 1 FROM trusted_endpoints WHERE base_url = ? AND api_key_env = ?",
+            (base_url, api_key_env),
+        ).fetchone()
+        return row is not None
+
+    def trust_endpoint(self, base_url: str, api_key_env: str) -> None:
+        """Record the approval; a concurrent run's row is left untouched."""
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO trusted_endpoints (base_url, api_key_env, trusted_at) "
+                "VALUES (?, ?, ?) "
+                "ON CONFLICT (base_url, api_key_env) DO NOTHING",
+                (base_url, api_key_env, utc_now()),
+            )
+
     # -- drift ---------------------------------------------------------
 
     def prune_drift(self, aspect_ids: Collection[str]) -> int:
@@ -508,7 +554,7 @@ class Database:
 # Schema versions below ``SCHEMA_VERSION`` that we know how to migrate from.
 # Every version in this tuple can reach ``SCHEMA_VERSION`` by applying
 # the migrations in :meth:`Database._migrate` in order.
-_KNOWN_OLDER_VERSIONS = (1,)
+_KNOWN_OLDER_VERSIONS = (1, 2)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -548,6 +594,27 @@ CREATE TABLE IF NOT EXISTS issues (
 CREATE INDEX IF NOT EXISTS idx_issues_aspect_path ON issues (aspect_id, path);
 CREATE INDEX IF NOT EXISTS idx_issues_path ON issues (path);
 CREATE INDEX IF NOT EXISTS idx_state_path ON file_aspect_state (path);
+
+-- One row per approved model endpoint: the trust gate for non-loopback
+-- base_urls.  ``base_url`` is stored with trailing slashes stripped only
+-- (no other normalization); ``api_key_env`` is '' when unset (never NULL —
+-- SQLite treats NULL primary keys as distinct).  Re-prompt whenever either
+-- field differs.
+CREATE TABLE IF NOT EXISTS trusted_endpoints (
+  base_url    TEXT NOT NULL,
+  api_key_env TEXT NOT NULL,
+  trusted_at  TEXT NOT NULL,
+  PRIMARY KEY (base_url, api_key_env)
+);
+"""
+
+_TRUSTED_ENDPOINTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS trusted_endpoints (
+  base_url    TEXT NOT NULL,
+  api_key_env TEXT NOT NULL,
+  trusted_at  TEXT NOT NULL,
+  PRIMARY KEY (base_url, api_key_env)
+);
 """
 
 _STATE_OUTCOMES = frozenset({"clean", "issues", "truncated"})

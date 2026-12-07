@@ -77,13 +77,18 @@ def ask(question: str, *, answers: Answers, default: str | None = None) -> str:
     return value
 
 
+def default_answers(question: str) -> str:
+    """The production ``Answers`` implementation: read one line from stdin."""
+    return input(question)
+
+
 def collect_answers(answers: Answers | None = None) -> InitAnswers:
     """Run the interactive prompts and validate the answers.
 
     Raises :class:`InitError` when a required answer is missing; a ``KeyboardInterrupt``
     propagates so the caller can abort without dumping anything.
     """
-    provider: Answers = answers if answers is not None else _default_answers
+    provider: Answers = answers if answers is not None else default_answers
     base_url = ask(
         f"Base URL of the OpenAI-compatible endpoint [default: {DEFAULT_BASE_URL}]:",
         answers=provider,
@@ -110,7 +115,7 @@ def render_init_config(answers: InitAnswers) -> str:
             "[llm]",
             LLMConfig(base_url=answers.base_url, model=answers.model),
             commented_fields=frozenset(
-                {"temperature", "call_timeout", "max_tokens", "reasoning_effort"}
+                {"temperature", "call_timeout", "max_tokens", "reasoning_effort", "api_key_env"}
             ),
         ),
         Section("[defaults]", DefaultsConfig()),
@@ -180,10 +185,6 @@ def init_config_path(destination: Path, config_name: str) -> Path:
     return destination / resolve_config_name(config_name)
 
 
-def _default_answers(question: str) -> str:
-    return input(question)
-
-
 def _collect_aspect(answers: Answers) -> AspectDraft | None:
     answer = ask("Add a code-review aspect? [y/N]:", answers=answers).lower()
     if answer not in ("y", "yes"):
@@ -250,6 +251,7 @@ __all__ = [
     "InitError",
     "ask",
     "collect_answers",
+    "default_answers",
     "init_config_path",
     "render_init_config",
     "resolve_config_name",

@@ -50,6 +50,7 @@ that the trace viewer is still running after the workflow exits.
 | kind | what it records |
 | --- | --- |
 | `run_start` / `run_end` | command, project, model, config limits, exit code |
+| `trust_declined` | the endpoint trust gate was declined (non-loopback `base_url`, no run) |
 | `agent_start` | agent label, system/user prompt, tool definitions and budgets |
 | `model_call` | complete request payload, raw/structured response, `thinking`, tool calls, usage, finish reason, HTTP status, duration, size, error |
 | `tool_call` | tool name, exact arguments, result or structured error, duration |

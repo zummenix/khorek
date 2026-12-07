@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import shlex
+import sys
 from pathlib import Path
 
 import httpx
@@ -816,3 +818,186 @@ def test_explore_and_fix_aspect_filter_and_no_issue_id(tmp_path: Path, capsys) -
     with pytest.raises(SystemExit) as exc_info:
         run_cli(fake, *explore_and_fix_args(project, "--issue-id", "1"))
     assert exc_info.value.code == 2
+
+
+# -- cloud auth: 401/403 abort the run ------------------------------------
+
+
+def test_explore_auth_error_aborts_with_exit_2(tmp_path: Path, capsys, monkeypatch) -> None:
+    monkeypatch.setenv("KHOREK_TEST_AUTH_KEY", "sk-secret")
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "# correct\nvalue = 1\n"},
+        llm={"api_key_env": "KHOREK_TEST_AUTH_KEY"},
+    )
+    chat_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal chat_calls
+        if request.method == "GET" and request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"object": "list", "data": []})
+        chat_calls += 1
+        return httpx.Response(401, json={"error": "bad key: sk-secret"})
+
+    assert (
+        main(
+            ["explore", "--project-root", str(project.root), "--db", str(project.db_path)],
+            transport=httpx.MockTransport(handler),
+        )
+        == 2
+    )
+    # One pair, one 401: the run aborted instead of burning through pairs.
+    assert chat_calls == 1
+    captured = capsys.readouterr()
+    assert "model call failed" in captured.err
+    assert "401" in captured.err
+    # The response body (which may echo the key) must never reach the message.
+    assert "sk-secret" not in captured.err
+
+
+def test_fix_auth_error_aborts_with_exit_2(tmp_path: Path, capsys, monkeypatch) -> None:
+    monkeypatch.setenv("KHOREK_TEST_AUTH_KEY", "sk-secret")
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "# correct\nvalue = 1\n"},
+        verify=[{"cmd": "true", "timeout": 10}],
+        llm={"api_key_env": "KHOREK_TEST_AUTH_KEY"},
+    )
+    seed_state(project, outcome="issues")
+    seed_issue(project, description="comment contradicts the code", line_start=1, line_end=1)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"object": "list", "data": []})
+        return httpx.Response(401, json={"error": "bad key: sk-secret"})
+
+    assert (
+        main(
+            ["fix", "--project-root", str(project.root), "--db", str(project.db_path)],
+            transport=httpx.MockTransport(handler),
+        )
+        == 2
+    )
+    captured = capsys.readouterr()
+    assert "model call failed" in captured.err
+    assert "401" in captured.err
+    assert "sk-secret" not in captured.err
+
+
+def test_fix_500_response_never_leaks_key_to_output(tmp_path: Path, capsys, monkeypatch) -> None:
+    monkeypatch.setenv("KHOREK_TEST_AUTH_KEY", "sk-secret")
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "# correct\nvalue = 1\n"},
+        verify=[{"cmd": "true", "timeout": 10}],
+        llm={"api_key_env": "KHOREK_TEST_AUTH_KEY"},
+    )
+    seed_state(project, outcome="issues")
+    seed_issue(project, description="comment contradicts the code", line_start=1, line_end=1)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"object": "list", "data": []})
+        return httpx.Response(500, text='{"error": "boom: sk-secret"}')
+
+    assert (
+        main(
+            ["fix", "--project-root", str(project.root), "--db", str(project.db_path)],
+            transport=httpx.MockTransport(handler),
+        )
+        == 1
+    )
+    captured = capsys.readouterr()
+    # The body is kept (it explains the failure) but the key is redacted.
+    assert "500" in captured.out
+    assert "[REDACTED]" in captured.out
+    assert "sk-secret" not in captured.err
+    assert "sk-secret" not in captured.out
+
+
+def test_fix_strips_api_key_env_from_verify_commands(tmp_path: Path, monkeypatch) -> None:
+    """Commands without keep_api_key_env never see the credential."""
+    monkeypatch.setenv("KHOREK_TEST_VERIFY_KEY", "sk-secret")
+
+    def probe(marker: Path) -> dict[str, object]:
+        code = (
+            "import os; from pathlib import Path; "
+            f"Path({str(marker)!r}).write_text(os.environ.get('KHOREK_TEST_VERIFY_KEY', ''))"
+        )
+        return {"cmd": f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}", "timeout": 10}
+
+    stripped_marker = tmp_path / "stripped.txt"
+    kept_marker = tmp_path / "kept.txt"
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "# wrong\nvalue = 1\n"},
+        verify=[
+            probe(stripped_marker),
+            {**probe(kept_marker), "keep_api_key_env": True},
+        ],
+        llm={"api_key_env": "KHOREK_TEST_VERIFY_KEY"},
+    )
+    seed_state(project, outcome="issues")
+    seed_issue(project, description="comment contradicts the code", line_start=1, line_end=1)
+    fake = FakeModel([edit("# wrong", "# right"), fix_report(), review(True, "good")])
+
+    assert run_cli(fake, *fix_args(project)) == 0
+    assert stripped_marker.read_text() == ""
+    assert kept_marker.read_text() == "sk-secret"
+
+
+def test_explore_with_cloud_endpoint_sends_bearer_header(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    """A non-loopback endpoint is approved through the trust gate, then used.
+
+    The loopback base_url would skip the gate entirely, so this uses a real
+    cloud URL and approves it through the answers seam before the transport
+    sees the bearer header.
+    """
+    monkeypatch.setenv("KHOREK_TEST_CLOUD_KEY", "sk-cloud-secret")
+    project = make_project(
+        tmp_path / "project",
+        llm={
+            "base_url": "https://api.example.com/v1",
+            "api_key_env": "KHOREK_TEST_CLOUD_KEY",
+        },
+    )
+    fake = FakeModel([report()])
+
+    assert run_cli(fake, *explore_args(project), answers=lambda _question: "y") == 0
+
+    assert fake.model_headers[0].get("authorization") == "Bearer sk-cloud-secret"
+    assert fake.chat_headers[0].get("authorization") == "Bearer sk-cloud-secret"
+    assert "sk-cloud-secret" not in capsys.readouterr().out
+
+
+def test_traces_stop_respects_observe_directory_without_credentials(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    """Offline ``traces`` loads config without checking credential availability."""
+    monkeypatch.delenv("KHOREK_TEST_MISSING_KEY_VAR", raising=False)
+    custom_dir = tmp_path / "custom-traces"
+    custom_dir.mkdir()
+    project = make_project(
+        tmp_path / "project",
+        llm={"api_key_env": "KHOREK_TEST_MISSING_KEY_VAR"},
+        observe={"enabled": True, "directory": str(custom_dir)},
+    )
+
+    exit_code = main(
+        [
+            "traces",
+            "--project-root",
+            str(project.root),
+            "--db",
+            str(project.db_path),
+            "--stop",
+        ]
+    )
+
+    assert exit_code == 0
+    out = capsys.readouterr().out
+    # The configured [observe].directory wins even though the cloud key named
+    # by api_key_env is missing; the credential check must not hide the setting.
+    assert str(custom_dir.resolve()) in out

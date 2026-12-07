@@ -33,6 +33,7 @@ from langgraph.graph import END, StateGraph
 from khorek.agents.fixer import FixerAgent
 from khorek.agents.reviewer import ReviewerAgent
 from khorek.agents.verifier import VerifierAgent
+from khorek.config import ConfigError, resolve_api_key
 from khorek.context import AppContext
 from khorek.db import Database, Issue
 from khorek.diff import format_changes
@@ -41,7 +42,7 @@ from khorek.llm import AgentError
 from khorek.report import FixStats
 from khorek.snapshots import Snapshotter
 from khorek.verify import Failure, run_commands
-from khorek.workflows.revalidation import Revalidator
+from khorek.workflows.revalidation import RevalidationResult, Revalidator
 
 MAX_LAST_ERROR_CHARS = 2000
 
@@ -259,6 +260,25 @@ class _FixWorkflow:
     def _label(issue: Issue) -> str:
         return f"fix #{issue.id} {issue.aspect_id} {issue.path}"
 
+    def _restore_snapshot_before_abort(self, state: FixState) -> None:
+        """Restore the captured file before a fatal auth error propagates.
+
+        The fail route restores snapshots and invalidates the sha cache, but an
+        auth error re-raised by the fix/verify/review handlers bypasses it.  A
+        partial fix left on disk would be unverified, so restore (best effort)
+        and drop the cached hash before the fatal error escapes.
+        """
+        issue = state.current
+        snapshotter = state.snapshotter
+        if snapshotter is not None:
+            try:
+                snapshotter.restore()
+            except OSError as exc:
+                if issue is not None:
+                    self.app.reporter.message(f"{self._label(issue)}: restore failed: {exc}")
+        if issue is not None:
+            self._sha_cache.pop(issue.path, None)
+
     # -- nodes ---------------------------------------------------------
 
     def _prepare(self, state: FixState) -> dict[str, Any]:
@@ -357,6 +377,9 @@ class _FixWorkflow:
                 previous_source=state.previous_source,
             )
         except AgentError as exc:
+            if exc.code == "auth":
+                self._restore_snapshot_before_abort(state)
+                raise
             return {
                 "fix_fixed": False,
                 "fix_error": f"fixer [{exc.code}]: {exc}",
@@ -382,7 +405,19 @@ class _FixWorkflow:
     def _verify(self, state: FixState) -> dict[str, Any]:
         issue = state.current
         assert issue is not None
-        result = run_commands(self.app.project_root, self.app.config.verify)
+        try:
+            api_key = resolve_api_key(self.app.config.llm)
+        except ConfigError:
+            # The config loader already failed fast on a missing key; this
+            # only guards a mid-run environment change.  Without the value
+            # there is nothing to strip by name and nothing to redact.
+            api_key = None
+        result = run_commands(
+            self.app.project_root,
+            self.app.config.verify,
+            api_key_env=self.app.config.llm.api_key_env,
+            api_key=api_key,
+        )
         if result.passed:
             absolute = self.app.project_root / issue.path
             try:
@@ -403,6 +438,9 @@ class _FixWorkflow:
         try:
             summary = self.verifier.summarise(failures)
         except AgentError as exc:
+            if exc.code == "auth":
+                self._restore_snapshot_before_abort(state)
+                raise
             summary = fallback_failure_summary(failures)
             self.app.reporter.message(
                 f"{self._label(issue)}: "
@@ -436,6 +474,9 @@ class _FixWorkflow:
         try:
             outcome = self.reviewer.review(issue, diff, verify_status)
         except AgentError as exc:
+            if exc.code == "auth":
+                self._restore_snapshot_before_abort(state)
+                raise
             self.app.reporter.message(
                 f"{self._label(issue)}: reviewer error [{exc.code}]: {exc}; treating as approved"
             )
@@ -497,13 +538,21 @@ class _FixWorkflow:
         # Self-healing revalidation: re-judge every advanced aspect that still
         # has open issues on this path against the post-fix contents, refreshing
         # or closing their rows in place.  These calls are free of the
-        # ``--limit`` attempt budget; they degrade gracefully on any error.
-        revalidation = self._revalidator.revalidate(path, advanced)
+        # ``--limit`` attempt budget; they degrade gracefully on any error
+        # except an auth failure, which aborts the run after the cleanup below.
+        revalidation = RevalidationResult()
+        revalidation_error: Exception | None = None
+        try:
+            revalidation = self._revalidator.revalidate(path, advanced)
+        except Exception as exc:  # e.g. an auth error during sibling revalidation
+            revalidation_error = exc
 
         # The pair drained -> mark clean / delete-if-truncated, per aspect that
         # drained, not just the aspect that was fixed.  A revalidation may have
         # emptied a sibling aspect, so the drain is keyed on the post-revalidation
-        # issue set, not only on the fixed aspect.
+        # issue set, not only on the fixed aspect.  This cleanup runs even when
+        # revalidation raised, so a half-cleaned pair can never strand its
+        # remaining issues behind a matching file hash.
         for aspect_id in advanced:
             if database.open_issues_for(aspect_id, path):
                 continue
@@ -517,8 +566,19 @@ class _FixWorkflow:
 
         # The file changed; a later same-path issue must re-hash it.
         self._sha_cache.pop(path, None)
+
+        # Report the completed fix first: when sibling revalidation fails
+        # (e.g. an auth error) the run aborts, but the verified fix was kept
+        # on disk — the user must not see a fatal error without being told
+        # that the fix was kept.
         self.app.reporter.fix_finished(issue.id, issue.aspect_id, path)
         self.app.reporter.fix_report(issue, state.fix_summary, review_summary=state.review_summary)
+
+        if revalidation_error is not None:
+            # The drained-pair cleanup above still ran, so the database is
+            # consistent; now let the failure (e.g. an auth error) abort the run.
+            raise revalidation_error
+
         return {
             "stats": replace(
                 state.stats,
