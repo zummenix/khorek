@@ -14,6 +14,10 @@ base_url = "http://127.0.0.1:11434/v1"   # required
 model = "inkling-2-mini:26b-a5b-nvfp4"    # required
 ```
 
+Cloud endpoints work the same way: point `base_url` at the provider's
+OpenAI-compatible endpoint and set `api_key_env` to the name of an environment
+variable holding the key — see [Cloud endpoints](#cloud-endpoints).
+
 The repository's own [`khorek.toml`](../khorek.toml) is a complete, working
 example.
 
@@ -26,7 +30,7 @@ wins over the file:
 | --- | --- | --- |
 | `KHOREK_LLM_BASE_URL` | `llm.base_url` | string |
 | `KHOREK_LLM_MODEL` | `llm.model` | string |
-| `KHOREK_LLM_TEMPERATURE` | `llm.temperature` | number |
+| `KHOREK_LLM_TEMPERATURE` | `llm.temperature` | number; empty means `None` (omit) |
 | `KHOREK_LLM_CALL_TIMEOUT` | `llm.call_timeout` | number |
 | `KHOREK_LLM_MAX_TOKENS` | `llm.max_tokens` | integer |
 | `KHOREK_LLM_REASONING_EFFORT` | `llm.reasoning_effort` | string; empty means `None` |
@@ -48,10 +52,72 @@ required; everything else has a default.
 | --- | --- | --- | --- |
 | `base_url` | string | *(required)* | Base URL of the OpenAI-compatible endpoint, e.g. `http://127.0.0.1:11434/v1`.  The harness appends `/models` (preflight) and `/chat/completions`. |
 | `model` | string | *(required)* | Model name sent as `model` in every request. |
-| `temperature` | float | `0.2` | Sampling temperature, `0.0`–`2.0`. |
+| `temperature` | float \| omit | *(omit)* | Sampling temperature, `0.0`–`2.0`.  Omitting it (or setting the env override to empty) leaves the field out of the request, so the endpoint's own default applies.  `0` is a valid value and is sent as `0`. |
 | `call_timeout` | float | `600.0` | Per-call HTTP timeout in seconds (`> 0`).  A timed-out call raises a `timeout` agent error. |
 | `max_tokens` | int | `8192` | Hard output cap in tokens (`>= 0`).  Ollama maps this to `num_predict`.  A model that hits the cap stops with `finish_reason=length`; when it then replies with text instead of a tool call, the harness aborts the agent with a `budget` error instead of paying for a second identical call.  `0` omits the field, leaving the model's own default. |
+| `api_key_env` | string \| omit | *(unset)* | Name of the environment variable holding the API key for cloud endpoints (e.g. `"OPENAI_API_KEY"`).  The key itself never lives in the config file; it is resolved from the environment at request time.  The name must be a valid environment variable name.  This is the only credential source.  Omit for a local endpoint (e.g. Ollama), which needs no key.  See [Cloud endpoints](#cloud-endpoints). |
 | `reasoning_effort` | string \| omit | *(unset)* | Reasoning level passed to the model (`none`, `low`, `medium`, `high`, ...).  Values are backend-specific and passed through unchecked; the valid set is whatever the endpoint accepts (Ollama: `none|low|medium|high`, OpenAI: `minimal|low|medium|high`).  Omitting it leaves the field out of the request entirely, so the model keeps its own default; `"none"` switches thinking off on Ollama's `/v1/chat/completions`.  Per-agent `reasoning_effort` values override this. |
+
+## Cloud endpoints
+
+Any OpenAI-compatible endpoint works — OpenAI, OpenRouter, Groq, Together, and
+similar — with one extra setting in `[llm]`:
+
+```toml
+[llm]
+base_url = "https://api.example.com/v1"
+model = "some-model"
+api_key_env = "OPENAI_API_KEY"   # name of the env var holding the key
+```
+
+The harness sends the key as `Authorization: Bearer <key>` on the preflight
+probe (`GET /models`) and on every `POST /chat/completions`.  The key is read
+from the environment at request time and is never written to the config file,
+the traces, or any log message.
+
+`api_key_env` is the only credential source: there is no environment variable
+that carries the key itself.  If `api_key_env` names an unset or empty
+variable, the config fails to load with a `ConfigError` naming the variable.
+
+### Endpoint trust gate
+
+The config file decides where credentials go and where model output lands, so
+a repository you do not trust could aim khorek at an attacker-controlled
+endpoint.  Before khorek contacts any **non-loopback** `base_url` — regardless
+of where the URL came from (the config file, `KHOREK_LLM_BASE_URL`, or
+`--config`) — it asks you to approve the `(base_url, api_key_env)` pair once
+per project:
+
+* **Loopback exemption:** `localhost` (any case) or a literal loopback IP
+  (`127.0.0.0/8`, `::1`) never prompts.  No DNS resolution is performed;
+  `0.0.0.0` is *not* exempt, and an unparseable URL prompts.
+* **Approval:** the prompt shows the `base_url` as an escaped literal
+  (control characters in a repository-controlled URL can never reach the
+  terminal) and the `api_key_env` name (never the key value), with an
+  explicit plaintext warning when the scheme is `http://`.  The default
+  answer is **No**; the approval is recorded in the project database
+  (`trusted_endpoints` table).
+* **Re-prompt:** whenever either field of the pair changes.
+* **Decline or non-interactive:** the run exits with code 2 and no trust row
+  is written.  There is no non-interactive escape hatch — run khorek from an
+  interactive terminal once to seed the approval; after that, cron and CI on
+  the same machine work without a prompt.  A redirected or piped stdin is
+  never treated as an answer.
+
+A `401` or `403` is treated as unrecoverable:
+
+* preflight: fatal (`ModelUnavailable`, exit 2) with a message naming the
+  credential source to check;
+* mid-run: the run aborts immediately with a fatal `auth` error (exit 2),
+  instead of turning the failure into a per-pair/per-issue error and burning
+  through the queue.  The fail-open paths in the fix workflow (reviewer error
+  treated as approved, verifier error falling back to raw output) never swallow
+  an `auth` error either.
+
+Other statuses keep their existing behavior (warn-and-continue preflight,
+per-pair error).  `temperature` is omittable for endpoints that reject it (e.g.
+reasoning models): omit the key, or set `KHOREK_LLM_TEMPERATURE` to an empty
+value.
 
 ## [defaults]
 
@@ -147,6 +213,7 @@ the model can never choose or alter them.
 | --- | --- | --- | --- |
 | `cmd` | string | *(required)* | Command line run with a shell (`shell=True`), e.g. `"uv run pytest -q"`. |
 | `timeout` | float | `120.0` | Per-command timeout in seconds (`> 0`).  A timeout is a failure with no exit code. |
+| `keep_api_key_env` | bool | `false` | Verification commands never see the credential environment by default: the variable named by `[llm] api_key_env` is stripped from their environment.  `true` keeps that variable, so the command sees the API key. |
 
 ## [[aspects]]
 

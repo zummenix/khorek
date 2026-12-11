@@ -27,12 +27,18 @@ from khorek.issues import (
     staleness,
 )
 from khorek.issues import delete as delete_issues
-from khorek.llm import LLMClient, ModelUnavailable
+from khorek.llm import AgentError, LLMClient, ModelUnavailable
 from khorek.lock import LockError, LockHeld, acquire
 from khorek.report import Reporter
 from khorek.trace import TraceRecorder, trace_dir_for
 from khorek.trace_server import ServerInfo, start_viewer, stop_viewer
 from khorek.trace_server import serve as serve_traces
+from khorek.trust import (
+    confirm_endpoint_trust,
+    endpoint_row,
+    escape_control_characters,
+    is_loopback,
+)
 from khorek.workflows.explore import run_explore
 from khorek.workflows.explore_and_fix import run_explore_and_fix
 from khorek.workflows.fix import run_fix
@@ -83,11 +89,11 @@ def main(
         return _run_init(args, answers)
 
     if args.command == "explore":
-        return _run_explore(args, transport)
+        return _run_explore(args, transport, answers)
     if args.command == "fix":
-        return _run_fix(args, transport)
+        return _run_fix(args, transport, answers)
     if args.command == "explore-and-fix":
-        return _run_explore_and_fix(args, transport)
+        return _run_explore_and_fix(args, transport, answers)
     if args.command == "traces":
         return _run_traces(args)
     if args.command == "reset":
@@ -138,6 +144,56 @@ def _load_config_or_report(project_root: Path, args: argparse.Namespace) -> Conf
     except ConfigError as exc:
         print(f"khorek: {exc}", file=sys.stderr)
         return None
+
+
+def _ensure_endpoint_trusted(
+    config: Config,
+    *,
+    database: Database,
+    answers: Answers | None,
+    tracer: TraceRecorder | None,
+) -> bool:
+    """The endpoint trust gate: approve the pair once per project, then proceed.
+
+    The caller holds the run lock and passes the already-open write-mode
+    database, so the trust check, the prompt, and the approval insert all run
+    under that single lock hold — a concurrent run or ``reset`` cannot race
+    the gate or delete the database between the approval and the run that
+    uses it.  Returns True when the pair is already trusted or approved now
+    (the approval row is written immediately, before the run proceeds).
+    Returns False when the user declined or the prompt cannot be answered (no
+    interactive stdin); both fail closed with no row written.
+    """
+    base_url = config.llm.base_url
+    stored_url, stored_env = endpoint_row(base_url, config.llm.api_key_env)
+    if database.is_endpoint_trusted(stored_url, stored_env):
+        return True
+    try:
+        approved = confirm_endpoint_trust(config.llm, answers=answers)
+    except (EOFError, KeyboardInterrupt):
+        print(
+            "khorek: cannot prompt for endpoint trust interactively; "
+            "refusing to contact "
+            f"{escape_control_characters(base_url)}. Run khorek from "
+            "an interactive terminal once to trust this endpoint, or "
+            "point [llm] base_url at a loopback address.",
+            file=sys.stderr,
+        )
+        return False
+    if not approved:
+        if tracer is not None:
+            tracer.record(
+                "trust_declined",
+                base_url=base_url,
+                api_key_env=config.llm.api_key_env,
+            )
+        print(
+            f"khorek: declined to trust {escape_control_characters(base_url)}; not running",
+            file=sys.stderr,
+        )
+        return False
+    database.trust_endpoint(stored_url, stored_env)
+    return True
 
 
 def _prepare_run(
@@ -200,6 +256,7 @@ def _prepare_run(
             db_path=str(db_path),
             config={
                 "temperature": config.llm.temperature,
+                "api_key_env": config.llm.api_key_env,
                 "max_tokens": config.llm.max_tokens,
                 "reasoning_effort": config.llm.reasoning_effort,
                 "reasoning_effort_overrides": {
@@ -254,6 +311,36 @@ def _teardown(setup: RunSetup, viewer: ServerInfo | None, exit_code: int) -> Non
         )
 
 
+def _start_viewer(setup: RunSetup) -> ServerInfo | None:
+    """Start the trace viewer when tracing is on; print its URL when started."""
+    if setup.tracer is None:
+        return None
+    viewer = start_viewer(setup.tracer.trace_root)
+    if viewer is not None:
+        print(f"khorek traces: {viewer.url} ({viewer.root})", flush=True)
+    return viewer
+
+
+def _run_body(
+    setup: RunSetup,
+    database: Database,
+    args: argparse.Namespace,
+    body: WorkflowBody,
+) -> int:
+    """Prune drift and run the workflow body against the open database."""
+    reporter = Reporter()
+    pruned = database.prune_drift([aspect.id for aspect in setup.config.aspects])
+    app = AppContext(
+        project_root=setup.project_root,
+        config=setup.config,
+        database=database,
+        llm=setup.llm,
+        reporter=reporter,
+        tracer=setup.tracer,
+    )
+    return body(app, args.limit, pruned)
+
+
 def _run_workflow(
     args: argparse.Namespace,
     transport: httpx.BaseTransport | None,
@@ -261,11 +348,16 @@ def _run_workflow(
     command: str,
     require_verify: bool,
     body: WorkflowBody,
+    answers: Answers | None = None,
 ) -> int:
     """Run a workflow body with the shared preamble and teardown.
 
-    The model probe and trace recorder are set up before the lock so a fatal
-    run still leaves a record of why it failed.
+    The trace recorder is set up before the lock so a fatal run still leaves
+    a record of why it failed.  One lock is then held continuously from the
+    endpoint trust check through the model preflight and the workflow: a
+    concurrent ``reset`` cannot delete the database between the approval and
+    the run that uses it.  A loopback run has no trust gate, so it keeps the
+    probe first — a failed probe leaves no database behind.
     """
     prepared = _prepare_run(
         args,
@@ -281,41 +373,43 @@ def _run_workflow(
     viewer = None
     try:
         try:
-            setup.llm.preflight()
-        except ModelUnavailable as exc:
-            return _fail(str(exc))
-
-        try:
             with acquire(setup.db_path):
-                try:
+                if is_loopback(setup.config.llm.base_url):
+                    # No trust gate: probe first, then open the database, so
+                    # a failed probe leaves no database behind.
+                    try:
+                        setup.llm.preflight()
+                    except ModelUnavailable as exc:
+                        return _fail(str(exc))
                     with Database(setup.db_path, setup.project_root) as database:
-                        reporter = Reporter()
-                        pruned = database.prune_drift(
-                            [aspect.id for aspect in setup.config.aspects]
-                        )
-                        app = AppContext(
-                            project_root=setup.project_root,
-                            config=setup.config,
-                            database=database,
-                            llm=setup.llm,
-                            reporter=reporter,
-                            tracer=setup.tracer,
-                        )
-                        if setup.tracer is not None:
-                            viewer = start_viewer(setup.tracer.trace_root)
-                            if viewer is not None:
-                                print(
-                                    f"khorek traces: {viewer.url} ({viewer.root})",
-                                    flush=True,
-                                )
-                        exit_code = body(app, args.limit, pruned)
+                        viewer = _start_viewer(setup)
+                        exit_code = _run_body(setup, database, args, body)
                         return exit_code
-                except DatabaseError as exc:
-                    return _fail(str(exc))
+                # Non-loopback: the trust gate and the workflow share one
+                # open write-mode database under this single lock hold.
+                with Database(setup.db_path, setup.project_root) as database:
+                    if not _ensure_endpoint_trusted(
+                        setup.config,
+                        database=database,
+                        answers=answers,
+                        tracer=setup.tracer,
+                    ):
+                        return EXIT_FATAL
+                    try:
+                        setup.llm.preflight()
+                    except ModelUnavailable as exc:
+                        return _fail(str(exc))
+                    viewer = _start_viewer(setup)
+                    exit_code = _run_body(setup, database, args, body)
+                    return exit_code
+        except DatabaseError as exc:
+            return _fail(str(exc))
         except LockHeld as exc:
             return _fail(str(exc))
         except LockError as exc:
             return _fail(str(exc))
+        except AgentError as exc:
+            return _fail(f"model call failed: {exc}")
     finally:
         _teardown(setup, viewer, exit_code)
 
@@ -327,7 +421,11 @@ def _filter_label(aspect_ids: Sequence[str] | None, issue_ids: Sequence[int] | N
     return " ".join(parts)
 
 
-def _run_explore(args: argparse.Namespace, transport: httpx.BaseTransport | None) -> int:
+def _run_explore(
+    args: argparse.Namespace,
+    transport: httpx.BaseTransport | None,
+    answers: Answers | None = None,
+) -> int:
     aspect_ids = getattr(args, "aspects", None) or None
 
     def body(app: AppContext, limit: int, pruned: int) -> int:
@@ -345,10 +443,15 @@ def _run_explore(args: argparse.Namespace, transport: httpx.BaseTransport | None
         command="explore",
         require_verify=False,
         body=body,
+        answers=answers,
     )
 
 
-def _run_fix(args: argparse.Namespace, transport: httpx.BaseTransport | None) -> int:
+def _run_fix(
+    args: argparse.Namespace,
+    transport: httpx.BaseTransport | None,
+    answers: Answers | None = None,
+) -> int:
     aspect_ids = getattr(args, "aspects", None) or None
     issue_ids = getattr(args, "issue_ids", None) or None
 
@@ -380,10 +483,15 @@ def _run_fix(args: argparse.Namespace, transport: httpx.BaseTransport | None) ->
         command="fix",
         require_verify=True,
         body=body,
+        answers=answers,
     )
 
 
-def _run_explore_and_fix(args: argparse.Namespace, transport: httpx.BaseTransport | None) -> int:
+def _run_explore_and_fix(
+    args: argparse.Namespace,
+    transport: httpx.BaseTransport | None,
+    answers: Answers | None = None,
+) -> int:
     aspect_ids = getattr(args, "aspects", None) or None
 
     def body(app: AppContext, limit: int, pruned: int) -> int:
@@ -396,6 +504,7 @@ def _run_explore_and_fix(args: argparse.Namespace, transport: httpx.BaseTranspor
         command="explore-and-fix",
         require_verify=True,
         body=body,
+        answers=answers,
     )
 
 
@@ -404,7 +513,8 @@ def _resolve_trace_root(project_root: Path, args: argparse.Namespace) -> Path:
     if args.trace_dir is not None:
         return Path(args.trace_dir).expanduser().resolve()
     try:
-        config = load_config(project_root)
+        # Offline command: a missing cloud key must not hide [observe].directory.
+        config = load_config(project_root, require_credentials=False)
     except ConfigError:
         config = None
     if config is not None and config.observe.directory.strip():

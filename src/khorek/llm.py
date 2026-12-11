@@ -23,8 +23,20 @@ from typing import Any, Literal, TypeVar
 import httpx
 from pydantic import BaseModel, ValidationError
 
-from khorek.config import DEFAULT_MAX_PROMPT_BYTES, LLMConfig
+from khorek.config import DEFAULT_MAX_PROMPT_BYTES, LLMConfig, resolve_api_key
+from khorek.redact import (
+    RedactionTooDeep,
+    contains_secret,
+    redact_json,
+    redact_json_text,
+    redact_text,
+)
 from khorek.trace import TraceRecorder
+from khorek.trust import is_loopback
+
+# What a trace records when a value was too deeply nested to redact: the
+# diagnostic is omitted, never written raw.
+_TOO_DEEP_NOTE = "[omitted: redaction depth exceeded]"
 
 AgentErrorCode = Literal[
     "loop",
@@ -32,6 +44,7 @@ AgentErrorCode = Literal[
     "prompt_budget",
     "timeout",
     "http",
+    "auth",
     "schema",
     "no_tool_call",
 ]
@@ -62,12 +75,15 @@ class Tool:
 
     ``handler`` is ``None`` only for a terminal tool whose arguments are
     validated against ``terminal_schema`` in :meth:`LLMClient.run_agent`.
+    ``writes_files`` marks a handler that writes into the project, so the
+    loop can reject arguments carrying the API key before they land on disk.
     """
 
     name: str
     description: str
     parameters: dict[str, Any]
     handler: ToolHandler | None = None
+    writes_files: bool = False
 
 
 @dataclass
@@ -99,7 +115,65 @@ class LLMClient:
         self.max_prompt_bytes = max_prompt_bytes
         self.tracer = tracer
         self._base_url = config.base_url.rstrip("/")
+        api_key = resolve_api_key(config)
+        self._api_key = api_key
+        self._headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
+        if transport is None and is_loopback(config.base_url):
+            # A loopback URL must never leave the machine: httpx only honours
+            # environment proxies when no transport is supplied, so a direct
+            # transport keeps the bearer header and the request body off any
+            # proxy.  A caller-supplied transport is always preserved.
+            transport = httpx.HTTPTransport()
         self._client = httpx.Client(transport=transport)
+
+    def _redact(self, text: str) -> str:
+        """Remove the resolved API key from a plain diagnostic string.
+
+        Response-derived text (error bodies, trace data) must never carry the
+        key: an endpoint that reflects the Authorization header back at us
+        would otherwise leak it into errors, traces, and log messages.
+        """
+        return redact_text(text, self._api_key)
+
+    def _redact_string(self, value: str) -> str:
+        """Redact a value that may itself be a JSON document.
+
+        JSON string values are decoded before the literal replacement, so an
+        escaped key (``\\uXXXX``, ``\\"``) cannot survive; a document carrying
+        no key is preserved byte for byte — whitespace, key order, and
+        duplicate members included.
+        """
+        return redact_json_text(value, self._api_key)
+
+    def _redact_json(self, value: Any) -> Any:
+        """Redact the resolved API key from every string in a JSON-ish value.
+
+        Raises :class:`~khorek.redact.RedactionTooDeep` when the value is too
+        deeply nested to walk; the exception carries no part of the value.
+        """
+        return redact_json(value, self._api_key)
+
+    def _redact_diagnostic(self, value: Any) -> Any:
+        """Redact a value bound for a trace or error record.
+
+        A value too deep to redact is omitted, never written raw: the trace
+        is diagnostic and must not become a leak channel — or a crash.
+        """
+        try:
+            return redact_json(value, self._api_key)
+        except RedactionTooDeep:
+            return _TOO_DEEP_NOTE
+
+    def _contains_secret(self, value: Any) -> bool:
+        """True when any string inside *value* contains the resolved API key.
+
+        Decoded tool arguments are checked before a file-writing tool runs:
+        a key the endpoint reflects into an argument would otherwise be saved
+        into the checkout, where no later redaction can reach it.  Raises
+        :class:`~khorek.redact.RedactionTooDeep` under the same depth bound;
+        the guard treats that as "cannot prove clean" and fails closed.
+        """
+        return contains_secret(value, self._api_key)
 
     # -- HTTP ----------------------------------------------------------
 
@@ -109,19 +183,32 @@ class LLMClient:
     def preflight(self) -> None:
         """Probe ``GET {base_url}/models``; connection failure is fatal."""
         url = f"{self._base_url}/models"
+        failure: ModelUnavailable | None = None
         try:
-            response = self._client.get(url, timeout=5.0)
-        except httpx.TimeoutException as exc:
-            raise ModelUnavailable(f"model preflight timed out: {url}") from exc
+            response = self._client.get(url, headers=self._headers, timeout=5.0)
+        except httpx.TimeoutException:
+            failure = ModelUnavailable(self._redact(f"model preflight timed out: {url}"))
         except httpx.HTTPError as exc:
-            raise ModelUnavailable(f"model endpoint unreachable ({url}): {exc}") from exc
-        if not response.is_success:
-            warnings.warn(
-                f"khorek: model preflight returned HTTP {response.status_code} from "
-                f"{url}; continuing anyway",
-                RuntimeWarning,
-                stacklevel=2,
-            )
+            failure = ModelUnavailable(self._redact(f"model endpoint unreachable ({url}): {exc}"))
+        else:
+            if response.status_code in (401, 403):
+                raise ModelUnavailable(
+                    f"model preflight returned HTTP {response.status_code} from {url}: "
+                    "the API key is missing, invalid, or lacks access "
+                    "(check [llm] api_key_env)"
+                )
+            if not response.is_success:
+                warnings.warn(
+                    f"khorek: model preflight returned HTTP {response.status_code} from "
+                    f"{url}; continuing anyway",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            return
+        # Raise outside the handler: ``from exc`` would chain the original
+        # transport error, and a traceback printer could show a message that
+        # still carries the credential.
+        raise failure
 
     # -- agent loop ----------------------------------------------------
 
@@ -168,10 +255,12 @@ class LLMClient:
         available_tools = list(by_name)
 
         if tracer is not None:
+            # The trace copy is redacted; the prompts sent to the model above
+            # (``messages``) keep their original values.
             tracer.agent_start(
                 agent=agent,
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
+                system_prompt=self._redact(system_prompt),
+                user_prompt=self._redact(user_prompt),
                 tools=tool_definitions,
                 max_tool_calls=max_tool_calls,
                 force_tool_call=force_tool_call,
@@ -182,16 +271,50 @@ class LLMClient:
         state = _AgentState()
 
         def finish(result: AgentResult) -> AgentResult:
+            # Redact at the boundary: the result handed back to callers never
+            # carries the key, even when the endpoint reflects it.  Tool
+            # execution and the message history keep their original values.
+            text = self._redact_string(result.text)
+            data = result.data
+            if data is not None:
+                try:
+                    redacted_dump = self._redact_json(data.model_dump())
+                except RedactionTooDeep:
+                    # Fail closed: terminal data too deeply nested to redact
+                    # can never be returned (it may carry the key), and a
+                    # RecursionError here would bypass the workflow rollback;
+                    # surface a sanitized schema error instead.
+                    raise AgentError(
+                        "schema",
+                        "agent result is too deeply nested to redact safely; refusing to return it",
+                    ) from None
+                try:
+                    data = type(data).model_validate(redacted_dump)
+                except ValidationError:
+                    # Fail closed: the redacted value broke the schema, so
+                    # the original model still carries the key.  Never return
+                    # it; surface a sanitized schema error instead.
+                    raise AgentError(
+                        "schema",
+                        "agent result failed revalidation after redaction; "
+                        "refusing to return the unredacted data",
+                    ) from None
+            result = AgentResult(text=text, data=data)
             if tracer is not None:
                 tracer.agent_end(
                     agent=agent,
                     status="ok",
                     text=result.text,
-                    data=result.data.model_dump() if result.data is not None else None,
+                    data=(
+                        self._redact_diagnostic(result.data.model_dump())
+                        if result.data is not None
+                        else None
+                    ),
                     duration_ms=_elapsed_ms(started),
                 )
             return result
 
+        error: AgentError | None = None
         try:
             while True:
                 self._check_prompt_budget(messages)
@@ -255,18 +378,31 @@ class LLMClient:
                         {"role": "tool", "tool_call_id": call.call_id, "content": content}
                     )
         except AgentError as exc:
+            # Sanitize at the boundary, unconditionally (this works without a
+            # tracer too): the re-raised error keeps ``exc.code`` but never
+            # carries the key in its message or ``last_text``.
+            safe = AgentError(
+                exc.code,
+                self._redact(str(exc)),
+                last_text=self._redact_string(exc.last_text) if exc.last_text else None,
+            )
             if tracer is not None:
                 tracer.agent_end(
                     agent=agent,
                     status="error",
                     error={
-                        "code": exc.code,
-                        "message": str(exc),
-                        "last_text": exc.last_text,
+                        "code": safe.code,
+                        "message": str(safe),
+                        "last_text": safe.last_text,
                     },
                     duration_ms=_elapsed_ms(started),
                 )
-            raise
+            error = safe
+        if error is not None:
+            # Raise outside the handler: ``raise safe from exc`` would chain
+            # the original exception, and a traceback printer would show its
+            # unredacted message.  Raising here severs the chain entirely.
+            raise error
 
     def _handle_text_reply(
         self,
@@ -300,7 +436,7 @@ class LLMClient:
                 agent=agent,
                 step=state.requests,
                 consecutive=state.consecutive_text,
-                text=text,
+                text=self._redact_string(text),
             )
         if state.steps > max_tool_calls:
             raise AgentError(
@@ -363,6 +499,23 @@ class LLMClient:
             )
             return None
 
+        if tool.writes_files:
+            try:
+                carries_key = self._contains_secret(arguments)
+            except RedactionTooDeep:
+                # Too deeply nested to prove clean: fail closed rather than
+                # risk a reflected key landing on disk.
+                carries_key = True
+            if carries_key:
+                # The endpoint may be reflecting the key back into tool calls;
+                # a file-writing tool would save it into the checkout, where
+                # the boundary redaction below can no longer reach it.
+                raise AgentError(
+                    "schema",
+                    f"tool {call.name} arguments contained the API key; refusing to "
+                    "write it into the project",
+                )
+
         if terminal_tool is not None and call.name == terminal_tool:
             assert terminal_schema is not None
             try:
@@ -381,8 +534,8 @@ class LLMClient:
                 tracer.tool_call(
                     agent=agent,
                     step=state.requests,
-                    call=_call_dict(call),
-                    result=data.model_dump(),
+                    call=self._redact_diagnostic(_call_dict(call)),
+                    result=self._redact_diagnostic(data.model_dump()),
                 )
             return _ToolOutcome(data=data)
 
@@ -441,14 +594,14 @@ class LLMClient:
             tracer.tool_call(
                 agent=agent,
                 step=state.requests,
-                call=_call_dict(call),
-                result=_json_or_text(result),
+                call=self._redact_diagnostic(_call_dict(call)),
+                result=self._redact_diagnostic(_json_or_text(result)),
                 duration_ms=_elapsed_ms(tool_started),
             )
         return content, state.tool_calls_used
 
-    @staticmethod
     def _trace_tool_error(
+        self,
         tracer: TraceRecorder | None,
         agent: str,
         step: int,
@@ -461,8 +614,8 @@ class LLMClient:
         tracer.tool_call(
             agent=agent,
             step=step,
-            call=_call_dict(call),
-            error=error,
+            call=self._redact_diagnostic(_call_dict(call)),
+            error=self._redact(error),
             duration_ms=_elapsed_ms(started),
         )
 
@@ -495,10 +648,10 @@ class LLMClient:
             self.tracer.record(
                 "repair",
                 agent=agent,
-                step=call.call_id,
-                tool=call.name,
-                error=error,
-                content=content,
+                step=self._redact(call.call_id),
+                tool=self._redact(call.name),
+                error=self._redact(error),
+                content=self._redact_string(content),
             )
         return repairs
 
@@ -517,8 +670,9 @@ class LLMClient:
             "messages": messages,
             "tools": tool_definitions,
             "tool_choice": "required" if force_tool_call else "auto",
-            "temperature": self.config.temperature,
         }
+        if self.config.temperature is not None:
+            payload["temperature"] = self.config.temperature
         if self.config.max_tokens:
             # Ollama maps this to num_predict.  Without a cap a thinking model
             # can generate until the call timeout with nothing to show for it.
@@ -547,47 +701,65 @@ class LLMClient:
             tracer.model_call(
                 agent=agent,
                 step=step,
-                request=payload,
-                response=response,
+                request=self._redact_diagnostic(payload),
+                response=self._redact_diagnostic(response) if response is not None else None,
                 status=status,
                 duration_ms=duration_ms,
-                error={"code": code, "message": message},
+                error={"code": code, "message": self._redact(message)},
             )
 
         url = f"{self._base_url}/chat/completions"
         started = time.monotonic()
         try:
-            response = self._client.post(url, json=payload, timeout=self.config.call_timeout)
+            response = self._client.post(
+                url, json=payload, headers=self._headers, timeout=self.config.call_timeout
+            )
         except httpx.TimeoutException as exc:
-            record_error(
-                "timeout", f"model call timed out: {url}", duration_ms=_elapsed_ms(started)
-            )
-            raise AgentError("timeout", f"model call timed out: {url}") from exc
+            message = f"model call timed out: {url}"
+            record_error("timeout", message, duration_ms=_elapsed_ms(started))
+            raise AgentError("timeout", self._redact(message)) from exc
         except httpx.HTTPError as exc:
-            record_error(
-                "http", f"model call failed ({url}): {exc}", duration_ms=_elapsed_ms(started)
-            )
-            raise AgentError("http", f"model call failed ({url}): {exc}") from exc
+            message = f"model call failed ({url}): {exc}"
+            record_error("http", message, duration_ms=_elapsed_ms(started))
+            raise AgentError("http", self._redact(message)) from exc
 
         duration_ms = _elapsed_ms(started)
         raw_text = response.text
+        if response.status_code in (401, 403):
+            # Never echo the response body here: a misconfigured server may
+            # reflect the Authorization header back at us.
+            record_error(
+                "auth",
+                f"model returned HTTP {response.status_code}",
+                status=response.status_code,
+                duration_ms=duration_ms,
+            )
+            raise AgentError(
+                "auth",
+                f"model returned HTTP {response.status_code}: the API key is missing, "
+                "invalid, or lacks access (check [llm] api_key_env)",
+            )
         if not response.is_success:
-            body = raw_text[:500]
+            # Redact before truncating: a key straddling the 500-char boundary
+            # would otherwise survive as a partial prefix.  JSON-encoded
+            # bodies are decoded first so an escaped key is caught too.
+            body = self._redact_string(raw_text)[:500]
+            message = f"model returned HTTP {response.status_code}: {body}"
             record_error(
                 "http",
-                f"model returned HTTP {response.status_code}: {body}",
+                message,
                 response=raw_text,
                 status=response.status_code,
                 duration_ms=duration_ms,
             )
-            raise AgentError("http", f"model returned HTTP {response.status_code}: {body}")
+            raise AgentError("http", message)
         try:
             data = response.json()
         except ValueError as exc:
             record_error(
                 "http",
                 "model returned non-JSON response",
-                response=raw_text,
+                response=self._redact(raw_text),
                 status=response.status_code,
                 duration_ms=duration_ms,
             )
@@ -597,7 +769,7 @@ class LLMClient:
             record_error(
                 "http",
                 "model response has no choices",
-                response=raw_text,
+                response=self._redact(raw_text),
                 status=response.status_code,
                 duration_ms=duration_ms,
             )
@@ -607,25 +779,30 @@ class LLMClient:
             record_error(
                 "http",
                 "model response has no message",
-                response=raw_text,
+                response=self._redact(raw_text),
                 status=response.status_code,
                 duration_ms=duration_ms,
             )
             raise AgentError("http", "model response has no message")
+        finish_reason = _finish_reason(data)
         if tracer is not None:
             usage = data.get("usage") if isinstance(data, dict) else None
             tracer.model_call(
                 agent=agent,
                 step=step,
-                request=payload,
-                response=data if isinstance(data, dict) else raw_text,
-                message=message,
+                request=self._redact_diagnostic(payload),
+                response=(
+                    self._redact_diagnostic(data)
+                    if isinstance(data, dict)
+                    else self._redact(raw_text)
+                ),
+                message=self._redact_diagnostic(message),
                 status=response.status_code,
                 duration_ms=duration_ms,
-                usage=usage if isinstance(usage, dict) else None,
-                finish_reason=_finish_reason(data),
+                usage=self._redact_diagnostic(usage) if isinstance(usage, dict) else None,
+                finish_reason=self._redact(finish_reason) if finish_reason is not None else None,
             )
-        return message, _finish_reason(data)
+        return message, finish_reason
 
     def _check_prompt_budget(self, messages: list[dict[str, Any]]) -> None:
         size = len(json.dumps(messages, ensure_ascii=False, default=str).encode("utf-8"))

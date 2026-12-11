@@ -200,6 +200,161 @@ def test_v1_database_readonly_open_is_allowed_and_unmigrated(tmp_path: Path) -> 
     assert "sha256" in columns
 
 
+def _create_v2_db(path: Path, project: Path) -> None:
+    """Create a schema-v2 database (no ``trusted_endpoints`` table)."""
+    now = "2024-01-01T00:00:00+00:00"
+    with sqlite3.connect(path) as raw:
+        raw.executescript(
+            """
+            CREATE TABLE meta (
+              key TEXT PRIMARY KEY,
+              value TEXT NOT NULL
+            );
+            CREATE TABLE file_aspect_state (
+              aspect_id TEXT NOT NULL,
+              path      TEXT NOT NULL,
+              sha256    TEXT NOT NULL,
+              outcome   TEXT NOT NULL CHECK (outcome IN ('clean', 'issues', 'truncated')),
+              updated_at TEXT NOT NULL,
+              PRIMARY KEY (aspect_id, path)
+            );
+            CREATE TABLE issues (
+              id          INTEGER PRIMARY KEY AUTOINCREMENT,
+              aspect_id   TEXT NOT NULL,
+              path        TEXT NOT NULL,
+              description TEXT NOT NULL,
+              line_start  INTEGER NOT NULL,
+              line_end    INTEGER NOT NULL,
+              severity    TEXT NOT NULL CHECK (severity IN ('low', 'medium', 'high')),
+              retry_count INTEGER NOT NULL DEFAULT 0,
+              last_error  TEXT,
+              created_at  TEXT NOT NULL,
+              updated_at  TEXT NOT NULL
+            );
+            CREATE INDEX idx_issues_aspect_path ON issues (aspect_id, path);
+            CREATE INDEX idx_issues_path ON issues (path);
+            CREATE INDEX idx_state_path ON file_aspect_state (path);
+            """
+        )
+        raw.executemany(
+            "INSERT INTO meta (key, value) VALUES (?, ?)",
+            [("project_root", str(project.resolve())), ("schema_version", "2")],
+        )
+        raw.execute(
+            "INSERT INTO issues "
+            "(aspect_id, path, description, line_start, line_end, severity, "
+            "retry_count, last_error, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)",
+            ("comments", "src/a.py", "v2 issue", 1, 1, "high", now, now),
+        )
+        raw.commit()
+
+
+def test_v2_database_migrates_on_write_open(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    path = tmp_path / "khorek.db"
+    _create_v2_db(path, project)
+
+    with Database(path, project) as db:
+        with sqlite3.connect(path) as raw:
+            meta = dict(raw.execute("SELECT key, value FROM meta").fetchall())
+            tables = {
+                row[0]
+                for row in raw.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+        assert meta["schema_version"] == SCHEMA_VERSION
+        assert "trusted_endpoints" in tables
+        # The seeded issue survived the migration.
+        assert db.count_issues() == 1
+        db.trust_endpoint("https://api.example.com/v1", "")
+        assert db.is_endpoint_trusted("https://api.example.com/v1", "")
+
+
+def test_v2_database_readonly_open_is_allowed_and_unmigrated(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    path = tmp_path / "khorek.db"
+    _create_v2_db(path, project)
+
+    with Database(path, project, readonly=True) as ro:
+        assert ro.readonly is True
+        assert ro.count_issues() == 1
+
+    with sqlite3.connect(path) as raw:
+        meta = dict(raw.execute("SELECT key, value FROM meta").fetchall())
+    assert meta["schema_version"] == "2"
+
+
+def test_failed_migration_rolls_back_the_schema_change(tmp_path: Path) -> None:
+    """A failed version stamp must not leave a half-migrated, un-openable database.
+
+    Python's sqlite3 autocommits DDL outside an explicit transaction, and
+    ``executescript`` implicitly commits: either would let the v1 ``DROP
+    COLUMN`` survive a failed stamp update, and a v1 stamp over a schema
+    whose ``issues.sha256`` is already gone makes every future open fail.
+    The schema change and the version stamp must roll back together.
+    """
+    project = tmp_path / "project"
+    project.mkdir()
+    path = tmp_path / "khorek.db"
+    _create_v1_db(path, project)
+    # A trigger that aborts the version-stamp update fails the migration
+    # after the DDL has run.
+    with sqlite3.connect(path) as raw:
+        raw.execute(
+            "CREATE TRIGGER fail_stamp BEFORE UPDATE ON meta "
+            "BEGIN SELECT RAISE(ABORT, 'stamp failure'); END"
+        )
+        raw.commit()
+
+    with pytest.raises(DatabaseError):
+        Database(path, project)
+
+    # The rollback restored both the column and the stamp ...
+    with sqlite3.connect(path) as raw:
+        meta = dict(raw.execute("SELECT key, value FROM meta").fetchall())
+        columns = {row[1] for row in raw.execute("PRAGMA table_info(issues)")}
+        tables = {
+            row[0]
+            for row in raw.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+        }
+    assert meta["schema_version"] == "1"
+    assert "sha256" in columns
+    assert "trusted_endpoints" not in tables
+
+    # ... so once the trigger is gone the database migrates cleanly.
+    with sqlite3.connect(path) as raw:
+        raw.execute("DROP TRIGGER fail_stamp")
+        raw.commit()
+    with Database(path, project) as db:
+        with sqlite3.connect(path) as raw:
+            meta = dict(raw.execute("SELECT key, value FROM meta").fetchall())
+            columns = {row[1] for row in raw.execute("PRAGMA table_info(issues)")}
+        assert meta["schema_version"] == SCHEMA_VERSION
+        assert "sha256" not in columns
+        assert db.count_issues() == 1
+
+
+def test_trust_endpoint_roundtrip_and_conflict(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    with Database(tmp_path / "khorek.db", project) as db:
+        assert db.is_endpoint_trusted("https://api.example.com/v1", "") is False
+        db.trust_endpoint("https://api.example.com/v1", "")
+        assert db.is_endpoint_trusted("https://api.example.com/v1", "") is True
+        # A concurrent run's insert must not raise or duplicate the row.
+        db.trust_endpoint("https://api.example.com/v1", "")
+        with db.connection:
+            rows = db.connection.execute("SELECT COUNT(*) FROM trusted_endpoints").fetchone()
+        assert rows[0] == 1
+        # A different api_key_env is a different pair: re-prompt territory.
+        assert db.is_endpoint_trusted("https://api.example.com/v1", "OTHER_KEY") is False
+        assert db.is_endpoint_trusted("https://other.example.com/v1", "") is False
+
+
 def test_state_crud(tmp_path: Path) -> None:
     project = tmp_path / "project"
     project.mkdir()

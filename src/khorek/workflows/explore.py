@@ -223,6 +223,8 @@ class _Explorer:
         try:
             report = self.aspect_agent.review(aspect=aspect, path=relative, content=content)
         except AgentError as exc:
+            if exc.code == "auth":
+                raise
             app.reporter.pair_errored(aspect.id, relative, exc.code, str(exc))
             return replace(stats, errored=1)
 

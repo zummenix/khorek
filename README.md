@@ -33,8 +33,9 @@ still-open one gets its line numbers refreshed.
 
 ## Quick start
 
-Requires [uv](https://docs.astral.sh/uv/) and a local OpenAI-compatible LLM
-server (e.g. [Ollama](https://ollama.com)) with a model.
+Requires [uv](https://docs.astral.sh/uv/) and an OpenAI-compatible LLM
+server with a model — a local one (e.g. [Ollama](https://ollama.com)) or a
+cloud endpoint (OpenAI, OpenRouter, Groq, ...) with an API key.
 
 ```bash
 git clone https://github.com/zummenix/khorek.git
@@ -51,6 +52,10 @@ khorek init      # interactively setup the `khorek.toml`
 It asks for the LLM base URL (skippable, defaults to a local Ollama server), the
 model name (required), a verify command (required, e.g. `ruff format --check .`),
 and whether to add the `comments` aspect. Existing configs are never overwritten.
+
+For a cloud endpoint, set `base_url` to the provider's OpenAI-compatible URL and
+`api_key_env` to the name of an environment variable holding the key — the key
+itself never lives in the file. See [docs/config.md](docs/config.md#cloud-endpoints).
 
 **Explore**
 

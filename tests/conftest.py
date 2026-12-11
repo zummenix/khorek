@@ -24,6 +24,7 @@ import pytest
 from khorek.cli import main
 from khorek.db import Database
 from khorek.files import sha256_file
+from khorek.init import Answers
 
 Message = dict[str, Any]
 ScriptItem = Message | Callable[[dict[str, Any]], Message]
@@ -31,7 +32,9 @@ ScriptItem = Message | Callable[[dict[str, Any]], Message]
 PROJECT_FILE = "# a correct comment\nvalue = 1\n"
 
 DEFAULT_LLM: dict[str, Any] = {
-    "base_url": "http://model.test/v1",
+    # Loopback on purpose: the endpoint trust gate never prompts for it, so
+    # workflow tests run without an answers seam.  Gate tests override it.
+    "base_url": "http://127.0.0.1:11434/v1",
     "model": "fake-model",
     "reasoning_effort": "none",
     "temperature": 0.0,
@@ -124,7 +127,9 @@ class FakeModel:
         self.script: list[ScriptItem] = list(script or [])
         self.model = model
         self.chat_requests: list[dict[str, Any]] = []
+        self.chat_headers: list[dict[str, str]] = []
         self.model_requests: int = 0
+        self.model_headers: list[dict[str, str]] = []
         self.transport = httpx.MockTransport(self._handle)
         self._next = 0
 
@@ -151,10 +156,12 @@ class FakeModel:
         path = request.url.path
         if request.method == "GET" and path.endswith("/models"):
             self.model_requests += 1
+            self.model_headers.append(dict(request.headers))
             return httpx.Response(200, json={"object": "list", "data": [{"id": self.model}]})
         if request.method == "POST" and path.endswith("/chat/completions"):
             body = json.loads(request.content)
             self.chat_requests.append(body)
+            self.chat_headers.append(dict(request.headers))
             if self._next >= len(self.script):
                 raise AssertionError(f"unexpected model call #{self._next + 1}: script exhausted")
             item = self.script[self._next]
@@ -280,9 +287,17 @@ def make_project(
     return project
 
 
-def run_cli(fake: FakeModel, *arguments: str | Path) -> int:
+def run_cli(
+    fake: FakeModel,
+    *arguments: str | Path,
+    answers: Answers | None = None,
+) -> int:
     """Run the CLI in-process with the fake model transport."""
-    return main([str(argument) for argument in arguments], transport=fake.transport)
+    return main(
+        [str(argument) for argument in arguments],
+        transport=fake.transport,
+        answers=answers,
+    )
 
 
 @pytest.fixture(autouse=True)

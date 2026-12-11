@@ -61,10 +61,11 @@ def test_init_happy_path_writes_canonical_config(tmp_path: Path, capsys) -> None
     expected = """[llm]
 base_url = "http://localhost:11434/v1"
 model = "qwen3.8:27b-mxfp8"
-# temperature = 0.2
+# temperature
 # call_timeout = 600.0
 # max_tokens = 8192
 # reasoning_effort
+# api_key_env
 
 [defaults]
 max_issues_per_file = 3
