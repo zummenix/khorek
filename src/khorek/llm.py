@@ -73,8 +73,9 @@ class AgentError(Exception):
 class Tool:
     """A tool exposed to the model.
 
-    ``handler`` is ``None`` only for a terminal tool whose arguments are
-    validated against ``terminal_schema`` in :meth:`LLMClient.run_agent`.
+    ``handler`` is ``None`` for a terminal tool, whose arguments are validated
+    against ``terminal_schema`` in :meth:`LLMClient.run_agent`; a non-terminal
+    tool left without a handler triggers one repair request instead.
     ``writes_files`` marks a handler that writes into the project, so the
     loop can reject arguments carrying the API key before they land on disk.
     """
@@ -509,7 +510,7 @@ class LLMClient:
             if carries_key:
                 # The endpoint may be reflecting the key back into tool calls;
                 # a file-writing tool would save it into the checkout, where
-                # the boundary redaction below can no longer reach it.
+                # the boundary redaction in run_agent can no longer reach it.
                 raise AgentError(
                     "schema",
                     f"tool {call.name} arguments contained the API key; refusing to "

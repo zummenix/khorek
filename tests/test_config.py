@@ -380,8 +380,8 @@ def test_non_ascii_key_value_fails_at_load(tmp_path: Path, monkeypatch) -> None:
     with pytest.raises(ConfigError) as exc_info:
         load_config(project.root)
     message = str(exc_info.value)
-    assert "KHOREK_TEST_NON_ASCII_KEY" in message  # the variable name is reported
-    assert "sk-ключ-secret" not in message  # the value never is
+    assert "KHOREK_TEST_NON_ASCII_KEY" in message
+    assert "sk-ключ-secret" not in message
 
 
 def test_resolve_api_key_rejects_non_ascii_value(monkeypatch) -> None:

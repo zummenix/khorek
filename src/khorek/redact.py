@@ -31,10 +31,6 @@ REDACTED = "[REDACTED]"
 # crashing the run.
 MAX_REDACT_DEPTH = 64
 
-# One JSON string literal: a quote, backslash escapes included.  Matching is
-# iterative, so redacting a document cannot recurse into deep nesting.
-_JSON_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
-
 
 class RedactionTooDeep(Exception):
     """A value exceeded the redaction depth bound and was not redacted.
@@ -134,6 +130,11 @@ def _contains_secret(value: Any, api_key: str | None, depth: int) -> bool:
             for key, item in value.items()
         )
     return False
+
+
+# One JSON string literal: a quote, backslash escapes included.  Matching is
+# iterative, so redacting a document cannot recurse into deep nesting.
+_JSON_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
 
 
 __all__ = [

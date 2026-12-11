@@ -66,7 +66,11 @@ def report_verification_tool() -> Tool:
                             "cmd": {"type": "string"},
                             "exit_code": {
                                 "type": ["integer", "null"],
-                                "description": "Exit code, or null for a timeout.",
+                                "description": (
+                                    "Exit code as reported, or null when the command "
+                                    "produced none (it timed out or could not be "
+                                    "started); never infer the cause."
+                                ),
                             },
                             "output_tail": {"type": "string"},
                         },
@@ -121,10 +125,12 @@ def _user_prompt(failures: Sequence[Failure]) -> str:
         for failure in failures
     ]
     return (
-        "The configured verification command failed, so the fix did not pass.\n"
+        "The configured verification commands failed, so the fix did not pass.\n"
         "Write a concise, actionable summary for the fixer agent that will try "
-        "again. The exit code is authoritative: a non-zero exit or timeout is a "
-        "failure regardless of what the output says.\n\n"
+        "again. A non-zero exit, a timeout, or a command that could not be "
+        "started at all is a failure regardless of what the output says; the "
+        "exit code is null in both the timeout and start-failure cases, so "
+        "rely on the output tail to tell them apart.\n\n"
         "Failure data (JSON):\n"
         f"{json.dumps(payload, indent=2, ensure_ascii=False)}\n\n"
         "Finish by calling report_verification."

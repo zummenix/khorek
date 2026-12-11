@@ -10,7 +10,7 @@ from khorek.llm import Tool
 
 
 def flat_schema(model: type[BaseModel]) -> dict[str, Any]:
-    """Return ``model_json_schema()`` with every ``$ref`` inlined."""
+    """Return ``model_json_schema()`` with every ``$ref`` inlined and ``$defs`` removed."""
     schema = model.model_json_schema()
     definitions = schema.get("$defs", {})
     if not isinstance(definitions, dict):
@@ -34,7 +34,7 @@ def _inline_refs(node: Any, definitions: dict[str, Any]) -> Any:
     """Inline JSON-schema ``$ref``s.
 
     Pydantic nests named models under ``$defs`` and refers to them with
-    ``$ref``. Small local models (the prototype target) often mishandle that.
+    ``$ref``. Small local models often mishandle that.
     Inlining keeps the exact field/enum constraints in a flat schema the model
     can follow.
     """

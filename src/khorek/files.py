@@ -39,7 +39,11 @@ _BINARY_PROBE_BYTES = 8192
 
 
 class PathEscapeError(ValueError):
-    """Raised when a requested path resolves outside the project root."""
+    """Raised for unsafe or unusable path requests.
+
+    Covers paths that resolve outside the project root, empty paths, and (in
+    :func:`resolve_within_root`) paths that do not exist.
+    """
 
 
 def walk_files(root: Path, start: str | Path = ".") -> list[Path]:

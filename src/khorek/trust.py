@@ -66,19 +66,6 @@ def escape_control_characters(text: str) -> str:
     return "".join(rendered)
 
 
-def _stdin_is_interactive() -> bool:
-    """True when stdin is a terminal that can answer a prompt.
-
-    ``input()`` happily reads redirected or piped stdin, so an
-    interactive-terminal check is what makes the prompts fail closed.
-    """
-    try:
-        return sys.stdin is not None and sys.stdin.isatty()
-    except (ValueError, OSError):
-        # A closed or otherwise unusable stdin cannot be interactive.
-        return False
-
-
 def confirm_endpoint_trust(llm: LLMConfig, *, answers: Answers | None = None) -> bool:
     """Ask the user whether to trust the configured endpoint; default No.
 
@@ -112,6 +99,19 @@ def confirm_endpoint_trust(llm: LLMConfig, *, answers: Answers | None = None) ->
         default="n",
     )
     return answer.strip().lower() in ("y", "yes")
+
+
+def _stdin_is_interactive() -> bool:
+    """True when stdin is a terminal that can answer a prompt.
+
+    ``input()`` happily reads redirected or piped stdin, so an
+    interactive-terminal check is what makes the prompts fail closed.
+    """
+    try:
+        return sys.stdin is not None and sys.stdin.isatty()
+    except (ValueError, OSError):
+        # A closed or otherwise unusable stdin cannot be interactive.
+        return False
 
 
 __all__ = [

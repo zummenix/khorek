@@ -316,7 +316,11 @@ def trace_viewer_calls(
 
 
 def explore_args(project: Project, *extra: str | Path) -> tuple[str | Path, ...]:
-    """Standard ``explore`` arguments for a tmp project."""
+    """Argv prefix pointing ``explore`` at *project*; *extra* is appended verbatim.
+
+    The ``--project-root``/``--db`` pair is always the tmp project's own root
+    and database, so tests never touch the real one.
+    """
     return (
         "explore",
         "--project-root",
@@ -328,7 +332,11 @@ def explore_args(project: Project, *extra: str | Path) -> tuple[str | Path, ...]
 
 
 def fix_args(project: Project, *extra: str | Path) -> tuple[str | Path, ...]:
-    """Standard ``fix`` arguments for a tmp project."""
+    """Argv prefix pointing ``fix`` at *project*; *extra* is appended verbatim.
+
+    The ``--project-root``/``--db`` pair is always the tmp project's own root
+    and database, so tests never touch the real one.
+    """
     return (
         "fix",
         "--project-root",
@@ -340,7 +348,11 @@ def fix_args(project: Project, *extra: str | Path) -> tuple[str | Path, ...]:
 
 
 def explore_and_fix_args(project: Project, *extra: str | Path) -> tuple[str | Path, ...]:
-    """Standard ``explore-and-fix`` arguments for a tmp project."""
+    """Argv prefix pointing ``explore-and-fix`` at *project*; *extra* is appended verbatim.
+
+    The ``--project-root``/``--db`` pair is always the tmp project's own root
+    and database, so tests never touch the real one.
+    """
     return (
         "explore-and-fix",
         "--project-root",
@@ -420,7 +432,7 @@ def python_command(code: str, *, timeout: float = 10.0) -> dict[str, object]:
 
 @pytest.fixture
 def project(tmp_path: Path) -> Project:
-    """A minimal tmp project with ``src/a.py`` and the comments aspect."""
+    """A tmp project built entirely from the defaults above, ready for a run."""
     return make_project(tmp_path / "project")
 
 

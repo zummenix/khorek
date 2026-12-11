@@ -820,7 +820,7 @@ def test_explore_and_fix_aspect_filter_and_no_issue_id(tmp_path: Path, capsys) -
     assert exc_info.value.code == 2
 
 
-# -- cloud auth: 401/403 abort the run ------------------------------------
+# -- cloud auth & redaction: 401/403 abort; key redacted elsewhere -----
 
 
 def test_explore_auth_error_aborts_with_exit_2(tmp_path: Path, capsys, monkeypatch) -> None:

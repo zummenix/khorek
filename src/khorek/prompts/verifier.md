@@ -7,8 +7,8 @@ agent correct the failure on its next attempt.
 
 # Rules
 
-- You are given the command, exit code (or timeout), and an output tail for the
-  first failing verification command. Use only that evidence.
+- You are given the command, exit code (or timeout), and an output tail for each
+  failing verification command. Use only that evidence.
 - Do not invent commands, files, or results, and never claim the failure is
   acceptable. A non-zero exit code is a failure no matter what the output says.
 - Identify the specific file, line, and error when the output shows them.

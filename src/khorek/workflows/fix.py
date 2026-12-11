@@ -47,57 +47,6 @@ from khorek.workflows.revalidation import RevalidationResult, Revalidator
 MAX_LAST_ERROR_CHARS = 2000
 
 
-def build_queue(
-    database: Database,
-    *,
-    exclude_ids: Collection[int] = (),
-    aspect_ids: Collection[str] | None = None,
-    issue_ids: Collection[int] | None = None,
-) -> list[Issue]:
-    """Return open issues in fix order (computed once per run).
-
-    ``exclude_ids`` is used by the combined explore-and-fix workflow: issues
-    already attempted in this run must never be dequeued a second time, even
-    though they stay open after a failure.  ``aspect_ids``/``issue_ids``
-    restrict the queue to the matching issues (OR within a filter, AND across
-    the two); an empty or ``None`` filter is no constraint.
-    """
-    excluded = set(exclude_ids)
-    return sorted(
-        (
-            issue
-            for issue in database.list_issues(aspect_ids=aspect_ids, issue_ids=issue_ids)
-            if issue.id not in excluded
-        ),
-        key=lambda issue: (
-            issue.retry_count,
-            _SEVERITY_RANK.get(issue.severity, _UNKNOWN_SEVERITY_RANK),
-            issue.created_at,
-            issue.id,
-        ),
-    )
-
-
-def trim_error(text: str, limit: int = MAX_LAST_ERROR_CHARS) -> str:
-    """Trim whitespace and bound an error/summary string."""
-    stripped = text.strip()
-    if len(stripped) <= limit:
-        return stripped
-    return "..." + stripped[-limit:]
-
-
-def fallback_failure_summary(failures: Sequence[Failure]) -> str:
-    """Raw failure text used when the Verifier itself fails."""
-    if not failures:
-        return "verification failed"
-    first = failures[0]
-    status = "timed out" if first.exit_code is None else f"exited with code {first.exit_code}"
-    detail = f"verification command failed: {first.cmd} ({status})"
-    if first.output_tail:
-        detail = f"{detail}\n{first.output_tail}"
-    return trim_error(detail)
-
-
 @dataclass
 class FixState:
     """State flowing through the fix graph (one issue at a time)."""
@@ -162,6 +111,57 @@ def run_fix(
         remaining = app.database.count_issues(aspect_ids=aspect_ids, issue_ids=issue_ids)
         app.reporter.fix_summary(stats, remaining=remaining)
     return stats
+
+
+def build_queue(
+    database: Database,
+    *,
+    exclude_ids: Collection[int] = (),
+    aspect_ids: Collection[str] | None = None,
+    issue_ids: Collection[int] | None = None,
+) -> list[Issue]:
+    """Return open issues in fix order (computed once per run).
+
+    ``exclude_ids`` is used by the combined explore-and-fix workflow: issues
+    already attempted in this run must never be dequeued a second time, even
+    though they stay open after a failure.  ``aspect_ids``/``issue_ids``
+    restrict the queue to the matching issues (OR within a filter, AND across
+    the two); an empty or ``None`` filter is no constraint.
+    """
+    excluded = set(exclude_ids)
+    return sorted(
+        (
+            issue
+            for issue in database.list_issues(aspect_ids=aspect_ids, issue_ids=issue_ids)
+            if issue.id not in excluded
+        ),
+        key=lambda issue: (
+            issue.retry_count,
+            _SEVERITY_RANK.get(issue.severity, _UNKNOWN_SEVERITY_RANK),
+            issue.created_at,
+            issue.id,
+        ),
+    )
+
+
+def trim_error(text: str, limit: int = MAX_LAST_ERROR_CHARS) -> str:
+    """Trim whitespace and bound an error/summary string."""
+    stripped = text.strip()
+    if len(stripped) <= limit:
+        return stripped
+    return "..." + stripped[-limit:]
+
+
+def fallback_failure_summary(failures: Sequence[Failure]) -> str:
+    """Raw failure text used when the Verifier itself fails."""
+    if not failures:
+        return "verification failed"
+    first = failures[0]
+    status = "timed out" if first.exit_code is None else f"exited with code {first.exit_code}"
+    detail = f"verification command failed: {first.cmd} ({status})"
+    if first.output_tail:
+        detail = f"{detail}\n{first.output_tail}"
+    return trim_error(detail)
 
 
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
@@ -408,9 +408,10 @@ class _FixWorkflow:
         try:
             api_key = resolve_api_key(self.app.config.llm)
         except ConfigError:
-            # The config loader already failed fast on a missing key; this
-            # only guards a mid-run environment change.  Without the value
-            # there is nothing to strip by name and nothing to redact.
+            # The config loader already rejected an unusable key value; this
+            # only guards the variable disappearing or being emptied mid-run.
+            # Without the value there is nothing to strip by name and nothing
+            # to redact.
             api_key = None
         result = run_commands(
             self.app.project_root,
@@ -522,8 +523,6 @@ class _FixWorkflow:
         # Only a row explored at the exact content the fix started from
         # (``pre_fix_sha``) is advanced; a row at different content was never
         # validated against this fix and stays stale (amendment G2, cross-aspect).
-        # The advanced aspects are exactly the ones revalidated below and the
-        # only ones eligible to drain.
         advanced: set[str] = set()
         for aspect_id in {
             issue.aspect_id,

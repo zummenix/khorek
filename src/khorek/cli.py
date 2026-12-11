@@ -155,14 +155,10 @@ def _ensure_endpoint_trusted(
 ) -> bool:
     """The endpoint trust gate: approve the pair once per project, then proceed.
 
-    The caller holds the run lock and passes the already-open write-mode
-    database, so the trust check, the prompt, and the approval insert all run
-    under that single lock hold — a concurrent run or ``reset`` cannot race
-    the gate or delete the database between the approval and the run that
-    uses it.  Returns True when the pair is already trusted or approved now
-    (the approval row is written immediately, before the run proceeds).
-    Returns False when the user declined or the prompt cannot be answered (no
-    interactive stdin); both fail closed with no row written.
+    Returns True when the pair is already trusted or approved now (the approval
+    row is written immediately, before the run proceeds).  Returns False when
+    the user declined or the prompt cannot be answered (no interactive stdin);
+    both fail closed with no row written.
     """
     base_url = config.llm.base_url
     stored_url, stored_env = endpoint_row(base_url, config.llm.api_key_env)
@@ -375,8 +371,6 @@ def _run_workflow(
         try:
             with acquire(setup.db_path):
                 if is_loopback(setup.config.llm.base_url):
-                    # No trust gate: probe first, then open the database, so
-                    # a failed probe leaves no database behind.
                     try:
                         setup.llm.preflight()
                     except ModelUnavailable as exc:
@@ -385,8 +379,6 @@ def _run_workflow(
                         viewer = _start_viewer(setup)
                         exit_code = _run_body(setup, database, args, body)
                         return exit_code
-                # Non-loopback: the trust gate and the workflow share one
-                # open write-mode database under this single lock hold.
                 with Database(setup.db_path, setup.project_root) as database:
                     if not _ensure_endpoint_trusted(
                         setup.config,
