@@ -88,23 +88,6 @@ def redact_json(value: Any, api_key: str | None) -> Any:
     return _redact_json(value, api_key, 0)
 
 
-def _redact_json(value: Any, api_key: str | None, depth: int) -> Any:
-    if isinstance(value, str):
-        return redact_json_text(value, api_key)
-    if depth >= MAX_REDACT_DEPTH:
-        raise RedactionTooDeep("value exceeds the redaction depth bound")
-    if isinstance(value, list):
-        return [_redact_json(item, api_key, depth + 1) for item in value]
-    if isinstance(value, dict):
-        return {
-            redact_json_text(key, api_key) if isinstance(key, str) else key: _redact_json(
-                item, api_key, depth + 1
-            )
-            for key, item in value.items()
-        }
-    return value
-
-
 def contains_secret(value: Any, api_key: str | None) -> bool:
     """True when any string inside *value* contains *api_key*.
 
@@ -130,6 +113,23 @@ def _contains_secret(value: Any, api_key: str | None, depth: int) -> bool:
             for key, item in value.items()
         )
     return False
+
+
+def _redact_json(value: Any, api_key: str | None, depth: int) -> Any:
+    if isinstance(value, str):
+        return redact_json_text(value, api_key)
+    if depth >= MAX_REDACT_DEPTH:
+        raise RedactionTooDeep("value exceeds the redaction depth bound")
+    if isinstance(value, list):
+        return [_redact_json(item, api_key, depth + 1) for item in value]
+    if isinstance(value, dict):
+        return {
+            redact_json_text(key, api_key) if isinstance(key, str) else key: _redact_json(
+                item, api_key, depth + 1
+            )
+            for key, item in value.items()
+        }
+    return value
 
 
 # One JSON string literal: a quote, backslash escapes included.  Matching is

@@ -100,9 +100,6 @@ def run_explore(
     return cast(ExploreStats, final["stats"])
 
 
-_SEVERITIES = frozenset({"low", "medium", "high"})
-
-
 class _Explorer:
     """Per-run agents and graph construction."""
 
@@ -289,6 +286,9 @@ class _Explorer:
         graph.add_edge("enumerate", "process")
         graph.add_conditional_edges("process", route, {"process": "process", END: END})
         return graph
+
+
+_SEVERITIES = frozenset({"low", "medium", "high"})
 
 
 __all__ = [

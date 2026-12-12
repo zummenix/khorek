@@ -34,10 +34,6 @@ from khorek.redact import (
 from khorek.trace import TraceRecorder
 from khorek.trust import is_loopback
 
-# What a trace records when a value was too deeply nested to redact: the
-# diagnostic is omitted, never written raw.
-_TOO_DEEP_NOTE = "[omitted: redaction depth exceeded]"
-
 AgentErrorCode = Literal[
     "loop",
     "budget",
@@ -50,6 +46,8 @@ AgentErrorCode = Literal[
 ]
 
 ToolHandler = Callable[[dict[str, Any]], dict[str, Any]]
+
+M = TypeVar("M", bound=BaseModel)
 
 
 class ModelUnavailable(Exception):
@@ -814,9 +812,6 @@ class LLMClient:
             )
 
 
-M = TypeVar("M", bound=BaseModel)
-
-
 @dataclass(frozen=True)
 class _ToolCall:
     call_id: str
@@ -959,6 +954,11 @@ def _format_validation(exc: ValidationError) -> str:
         location = ".".join(str(part) for part in error["loc"])
         details.append(f"{location}: {error['msg']}" if location else error["msg"])
     return "; ".join(details)
+
+
+# What a trace records when a value was too deeply nested to redact: the
+# diagnostic is omitted, never written raw.
+_TOO_DEEP_NOTE = "[omitted: redaction depth exceeded]"
 
 
 __all__ = [

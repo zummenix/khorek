@@ -34,9 +34,6 @@ DEFAULT_IGNORED_DIRS = frozenset(
     }
 )
 
-_CHUNK_SIZE = 1024 * 1024
-_BINARY_PROBE_BYTES = 8192
-
 
 class PathEscapeError(ValueError):
     """Raised for unsafe or unusable path requests.
@@ -328,6 +325,10 @@ def _is_oversized(path: Path, max_bytes: int) -> bool:
         return path.stat().st_size > max_bytes
     except OSError:
         return True
+
+
+_CHUNK_SIZE = 1024 * 1024
+_BINARY_PROBE_BYTES = 8192
 
 
 __all__ = [

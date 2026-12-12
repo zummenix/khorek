@@ -741,14 +741,6 @@ def _run_issues_mutation(
     return _report_outcomes(verb, outcomes)
 
 
-_HANDLERS = {
-    "list": _run_issues_list,
-    "show": _run_issues_show,
-    "dismiss": partial(_run_issues_mutation, verb="dismissed", operation=dismiss),
-    "delete": partial(_run_issues_mutation, verb="deleted", operation=delete_issues),
-}
-
-
 def _run_issues(args: argparse.Namespace) -> int:
     """Shared preamble for the ``khorek issues`` commands.
 
@@ -773,6 +765,24 @@ def _run_issues(args: argparse.Namespace) -> int:
     if handler is None:
         return _fail(f"unknown issues subcommand: {subcommand}")
     return handler(args, project_root, db_path)
+
+
+_HANDLERS = {
+    "list": _run_issues_list,
+    "show": _run_issues_show,
+    "dismiss": partial(_run_issues_mutation, verb="dismissed", operation=dismiss),
+    "delete": partial(_run_issues_mutation, verb="deleted", operation=delete_issues),
+}
+
+
+__all__ = [
+    "EXIT_ERROR",
+    "EXIT_FATAL",
+    "EXIT_OK",
+    "RunSetup",
+    "WorkflowBody",
+    "main",
+]
 
 
 if __name__ == "__main__":

@@ -42,6 +42,18 @@ class ServerInfo:
     root: Path
 
 
+class TraceServer(ThreadingHTTPServer):
+    """Threading HTTP server carrying the trace store and a verbosity flag."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address: tuple[str, int], store: TraceStore, *, verbose: bool = False):
+        super().__init__(address, make_handler(store))
+        self.store = store
+        self.verbose = verbose
+
+
 def server_info_path(root: Path) -> Path:
     """Return the pid/address file for a trace root."""
     return Path(root) / SERVER_INFO_NAME
@@ -249,18 +261,6 @@ def make_handler(store: TraceStore) -> type[BaseHTTPRequestHandler]:
     return TraceHandler
 
 
-class TraceServer(ThreadingHTTPServer):
-    """Threading HTTP server carrying the trace store and a verbosity flag."""
-
-    daemon_threads = True
-    allow_reuse_address = True
-
-    def __init__(self, address: tuple[str, int], store: TraceStore, *, verbose: bool = False):
-        super().__init__(address, make_handler(store))
-        self.store = store
-        self.verbose = verbose
-
-
 def serve(
     root: Path,
     *,
@@ -303,14 +303,6 @@ def serve(
     finally:
         server.server_close()
         _remove_server_info(Path(root), os.getpid())
-
-
-_WEB_DIR = Path(__file__).resolve().parent / "web"
-_CONTENT_TYPES = {
-    ".html": "text/html; charset=utf-8",
-    ".js": "text/javascript; charset=utf-8",
-    ".css": "text/css; charset=utf-8",
-}
 
 
 def _pid_alive(pid: int) -> bool:
@@ -486,6 +478,14 @@ def _json_response(handler: BaseHTTPRequestHandler, payload: object, status: int
 
 def _error(handler: BaseHTTPRequestHandler, status: int, message: str) -> None:
     _json_response(handler, {"error": message}, status=status)
+
+
+_WEB_DIR = Path(__file__).resolve().parent / "web"
+_CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+}
 
 
 __all__ = [

@@ -30,36 +30,6 @@ TRACE_ENV = "KHOREK_TRACE"
 TRACE_DIR_ENV = "KHOREK_TRACE_DIR"
 
 
-def trace_dir_for(db_path: Path) -> Path:
-    """Default trace root for a database: ``<db>.traces`` next to the DB."""
-    return db_path.with_name(db_path.name + ".traces")
-
-
-def message_summary(message: dict[str, Any]) -> dict[str, Any]:
-    """A response message reduced to the parts worth showing in a timeline."""
-    tool_calls = []
-    raw_calls = message.get("tool_calls")
-    if isinstance(raw_calls, list):
-        for raw in raw_calls:
-            if not isinstance(raw, dict):
-                continue
-            function = raw.get("function")
-            if not isinstance(function, dict):
-                continue
-            tool_calls.append(
-                {
-                    "id": raw.get("id"),
-                    "name": function.get("name"),
-                    "arguments": function.get("arguments"),
-                }
-            )
-    return {
-        "content": message.get("content"),
-        "thinking": _thinking_of(message),
-        "tool_calls": tool_calls,
-    }
-
-
 class TraceRecorder:
     """Writes one run's trace to ``<trace_root>/<run_id>/``."""
 
@@ -475,6 +445,36 @@ class TraceStore:
 
     def events_since(self, run_id: str, since: int) -> list[dict[str, Any]]:
         return [event for event in self.events(run_id) if int(event.get("seq", 0)) > since]
+
+
+def trace_dir_for(db_path: Path) -> Path:
+    """Default trace root for a database: ``<db>.traces`` next to the DB."""
+    return db_path.with_name(db_path.name + ".traces")
+
+
+def message_summary(message: dict[str, Any]) -> dict[str, Any]:
+    """A response message reduced to the parts worth showing in a timeline."""
+    tool_calls = []
+    raw_calls = message.get("tool_calls")
+    if isinstance(raw_calls, list):
+        for raw in raw_calls:
+            if not isinstance(raw, dict):
+                continue
+            function = raw.get("function")
+            if not isinstance(function, dict):
+                continue
+            tool_calls.append(
+                {
+                    "id": raw.get("id"),
+                    "name": function.get("name"),
+                    "arguments": function.get("arguments"),
+                }
+            )
+    return {
+        "content": message.get("content"),
+        "thinking": _thinking_of(message),
+        "tool_calls": tool_calls,
+    }
 
 
 def _now() -> str:

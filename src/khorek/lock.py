@@ -37,11 +37,6 @@ class LockHeld(LockError):
         super().__init__(f"database is locked by {holder}: {lock_path}")
 
 
-def lock_path_for(db_path: Path) -> Path:
-    """Return ``<db>.lock`` for a database path."""
-    return db_path.with_name(db_path.name + ".lock")
-
-
 @dataclass
 class RunLock:
     """A held lock; release it with :meth:`release` or as a context manager."""
@@ -76,6 +71,11 @@ class RunLock:
 
     def __exit__(self, *_exc_info: object) -> None:
         self.release()
+
+
+def lock_path_for(db_path: Path) -> Path:
+    """Return ``<db>.lock`` for a database path."""
+    return db_path.with_name(db_path.name + ".lock")
 
 
 @contextmanager
