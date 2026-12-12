@@ -156,7 +156,7 @@ def _add_workflow_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--trace-dir",
         default=None,
-        help="directory for run traces (default: <db>.traces)",
+        help="directory for run traces (default: [observe].directory, else <db>.traces)",
     )
 
 
@@ -180,7 +180,7 @@ def _add_issues_root_arguments(parser: argparse.ArgumentParser, *, suppressed: b
 
 
 def _add_list_arguments(parser: argparse.ArgumentParser, *, suppressed: bool) -> None:
-    """Add the repeatable list filters (OR within a flag, AND across flags)."""
+    """Add the repeatable list filters (OR within a flag, AND across flags) plus ``--stale``."""
     default = argparse.SUPPRESS if suppressed else []
     parser.add_argument(
         "--aspect",

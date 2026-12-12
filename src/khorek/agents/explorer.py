@@ -108,8 +108,10 @@ def _fit_answer(answer: str, max_bytes: int) -> dict[str, Any]:
 def _handoff_limit_result(max_handoffs: int, max_bytes: int) -> dict[str, Any]:
     """The hand-off-limit error, shrunk to fit *max_bytes*.
 
-    The full message is preferred; when it does not fit, the actionable hint
-    and then the count are dropped, and ``truncated`` marks the cut.
+    The full message is preferred; when it does not fit, the actionable hint,
+    then the count, then the ``error`` field itself are dropped in turn, and
+    ``truncated`` marks the cut.  When no message fits, ``{"truncated": True}``
+    is the floor, so the ``error`` key may be absent from the result.
     """
     return fit_result(
         {

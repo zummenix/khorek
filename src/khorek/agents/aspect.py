@@ -65,11 +65,11 @@ class RevalidationVerdict(BaseModel):
     )
     line_start: int | None = Field(
         default=None,
-        description="Refreshed 1-based first line; required when status is valid.",
+        description="Optional refreshed 1-based first line, needed to refresh a valid issue.",
     )
     line_end: int | None = Field(
         default=None,
-        description="Refreshed 1-based last line; required when status is valid.",
+        description="Optional refreshed 1-based last line, needed to refresh a valid issue.",
     )
     description: str | None = Field(
         default=None,
@@ -140,7 +140,6 @@ class AspectAgent:
     def review(self, *, aspect: AspectConfig, path: str, content: str) -> IssueReport:
         """Review one file for *aspect* and return the validated report."""
         tools: list[Tool] = list(self._read_tools)
-        # Revalidation never hands off to the explorer; only a full review does.
         if self._explorer is not None:
             tools.append(
                 ask_explorer_tool(

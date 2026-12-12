@@ -105,7 +105,6 @@ def test_api_key_env_is_stripped_from_command_environment(tmp_path: Path, monkey
 
 
 def test_keep_api_key_env_opt_in_keeps_the_credential(tmp_path: Path, monkeypatch) -> None:
-    """keep_api_key_env = true leaves the credential in the environment."""
     monkeypatch.setenv("KHOREK_TEST_VERIFY_KEY", "sk-secret")
     marker = tmp_path / "seen.txt"
     result = run_commands(
@@ -239,7 +238,6 @@ def test_json_escaped_key_is_redacted_from_failure_output(tmp_path: Path) -> Non
 
 
 def test_output_without_a_resolved_key_is_unchanged(tmp_path: Path) -> None:
-    """Redaction is a no-op when no key value is known."""
     code = "import sys; sys.stdout.write('echo: sk-secret\\n'); sys.exit(1)"
     result = run_commands(tmp_path, [command(python(code))], api_key_env=None, api_key=None)
 

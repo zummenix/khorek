@@ -1,8 +1,10 @@
 """Issue triage: staleness, prune, dismiss, delete, and list/show rendering.
 
 Plain database and filesystem operations: no LLM calls, no LangGraph.  The
-CLI layer owns locking, argument parsing, and output; the functions here take
-an open :class:`~khorek.db.Database` and project root.
+CLI layer owns locking, argument parsing, and output; the triage functions
+here take an open :class:`~khorek.db.Database` and project root, while
+``render_list`` and ``render_show`` are pure formatting helpers over an
+:class:`~khorek.db.Issue`.
 
 Staleness: an issue is *stale* when the file it was recorded on no longer
 matches its pair's (aspect, path) state row — the single version token the

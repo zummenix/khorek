@@ -1003,7 +1003,7 @@ def test_final_text_is_redacted_in_trace(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_result_data_is_redacted_at_the_finish_boundary(monkeypatch) -> None:
-    """H4: the data handed back to callers never carries the key."""
+    """The data handed back to callers never carries the key."""
     monkeypatch.setenv("KHOREK_TEST_LLM_KEY", "sk-test-secret")
     fake = FakeModel([tool_message("report", {"value": "reflected key: sk-test-secret"})])
     client = LLMClient(_auth_config(monkeypatch), transport=fake.transport)
@@ -1379,7 +1379,7 @@ def test_loopback_client_ignores_environment_proxies(monkeypatch) -> None:
 
 
 def test_agent_error_message_is_redacted_without_a_tracer(monkeypatch) -> None:
-    """H5: the re-raised error never carries the key, with or without a tracer."""
+    """The re-raised error never carries the key, with or without a tracer."""
     monkeypatch.setenv("KHOREK_TEST_LLM_KEY", "sk-test-secret")
 
     def broken(_arguments: dict[str, Any]) -> dict[str, Any]:

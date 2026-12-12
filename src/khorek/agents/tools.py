@@ -1,4 +1,4 @@
-"""Read-only file tools shared by the Aspect and Explorer agents.
+"""Read-only file tools shared by the Aspect, Explorer, and Reviewer agents.
 
 Every tool returns a dict and bounds its own serialized result to the
 configured ``max_tool_output_bytes``: the loop no longer truncates centrally.
@@ -67,10 +67,10 @@ def fit_result(
     """Return the first of *result* and *fallbacks* whose serialized size fits.
 
     *result* is the full result; *fallbacks* are progressively smaller valid
-    shapes of the same result, the last one being the floor.  Use this for
-    tools whose only variable cost is the path: they cannot shrink a payload,
-    so they drop optional fields instead.  The cap covers the whole JSON
-    result, metadata included.
+    shapes of the same result, the last one being the floor.  Callers decide
+    what to shrink — dropping entries or optional fields, cutting text or
+    paths short — and supply those shapes as *fallbacks*.  The cap covers the
+    whole JSON result, metadata included.
     """
     for candidate in (result, *fallbacks):
         if serialized_size(candidate) <= max_bytes:
@@ -114,7 +114,9 @@ def read_file_tool(root: Path, max_file_bytes: int, max_tool_output_bytes: int) 
         description=(
             "Read a UTF-8 text file from the project. The path must be relative to "
             "the project root. Reads lines *offset* through *offset+limit-1* "
-            "(1-based); both are optional and default to the whole file. The "
+            "(1-based); both are optional and default to the whole file, but a "
+            "single read never returns more than the hard cap of "
+            f"{MAX_FILE_LINES} lines. The "
             "result includes the line range, the number of lines shown, how many "
             "lines remain unread, and the numbered lines themselves; when "
             "truncated is true, use a later offset to keep reading."
@@ -133,7 +135,7 @@ def read_file_tool(root: Path, max_file_bytes: int, max_tool_output_bytes: int) 
                 "limit": {
                     "type": "integer",
                     "description": "Maximum number of lines to read (default: all "
-                    "lines from offset).",
+                    f"lines from offset; hard cap {MAX_FILE_LINES}).",
                 },
             },
             "required": ["path"],
@@ -263,7 +265,7 @@ def list_files_tool(root: Path, max_tool_output_bytes: int) -> Tool:
 
 
 def read_only_tools(root: Path, max_file_bytes: int, max_tool_output_bytes: int) -> list[Tool]:
-    """The shared read-only tool set used by both agents."""
+    """The shared read-only tool set used by every agent."""
     return [
         read_file_tool(root, max_file_bytes, max_tool_output_bytes),
         grep_tool(root, max_file_bytes, max_tool_output_bytes),

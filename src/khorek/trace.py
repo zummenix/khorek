@@ -361,7 +361,7 @@ class RunInfo:
 
 
 class TraceStore:
-    """Read-only access to a trace root for the CLI and the web UI."""
+    """Read-only access to a trace root for the web UI."""
 
     _RUN_ID_RE = r"^[A-Za-z0-9._-]+$"
 
