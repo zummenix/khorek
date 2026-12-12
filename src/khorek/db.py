@@ -54,19 +54,6 @@ class Issue:
     updated_at: str
 
 
-def utc_now() -> str:
-    """Return the current UTC time as an ISO-8601 string."""
-    return datetime.now(UTC).isoformat(timespec="seconds")
-
-
-def default_db_path(project_root: Path, home: Path | None = None) -> Path:
-    """Return ``~/.khorek/<readable-path>-<8 hex>.db`` for *project_root*."""
-    real = os.path.realpath(project_root)
-    digest = hashlib.sha256(real.encode("utf-8")).hexdigest()[:8]
-    base = home if home is not None else Path.home()
-    return base / ".khorek" / f"{_slug_readable(real)}-{digest}.db"
-
-
 class Database:
     """An open khorek database with schema applied and meta validated.
 
@@ -551,77 +538,17 @@ class Database:
         return int(issues_removed + state_removed)
 
 
-# Schema versions below ``SCHEMA_VERSION`` that we know how to migrate from.
-# Every version in this tuple can reach ``SCHEMA_VERSION`` by applying
-# the migrations in :meth:`Database._migrate` in order.
-_KNOWN_OLDER_VERSIONS = (1, 2)
+def utc_now() -> str:
+    """Return the current UTC time as an ISO-8601 string."""
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS meta (
-  key TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-);
 
--- One row per explored (aspect, file) pair. Written after every explore.
--- The pair's ``sha256`` is the single version token for its open issues: an
--- issue is stale iff the file no longer matches this row's sha (or the file is
--- missing).  A missing state row counts as fresh (a re-explore, not a prune).
--- See the fix workflow for the full rule.
-CREATE TABLE IF NOT EXISTS file_aspect_state (
-  aspect_id TEXT NOT NULL,
-  path      TEXT NOT NULL,
-  sha256    TEXT NOT NULL,
-  outcome   TEXT NOT NULL CHECK (outcome IN ('clean', 'issues', 'truncated')),
-  updated_at TEXT NOT NULL,
-  PRIMARY KEY (aspect_id, path)
-);
-
--- A row exists iff the issue is open.  There is no per-issue hash: the owning
--- (aspect, path) state row's sha256 is the version token.
-CREATE TABLE IF NOT EXISTS issues (
-  id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  aspect_id   TEXT NOT NULL,
-  path        TEXT NOT NULL,
-  description TEXT NOT NULL,          -- free form, what is wrong
-  line_start  INTEGER NOT NULL,       -- 1-based line number (clamped upstream)
-  line_end    INTEGER NOT NULL,
-  severity    TEXT NOT NULL CHECK (severity IN ('low', 'medium', 'high')),
-  retry_count INTEGER NOT NULL DEFAULT 0,
-  last_error  TEXT,
-  created_at  TEXT NOT NULL,
-  updated_at  TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_issues_aspect_path ON issues (aspect_id, path);
-CREATE INDEX IF NOT EXISTS idx_issues_path ON issues (path);
-CREATE INDEX IF NOT EXISTS idx_state_path ON file_aspect_state (path);
-
--- One row per approved model endpoint: the trust gate for non-loopback
--- base_urls.  ``base_url`` is stored with trailing slashes stripped only
--- (no other normalization); ``api_key_env`` is '' when unset (never NULL —
--- SQLite treats NULL primary keys as distinct).  Re-prompt whenever either
--- field differs.
-CREATE TABLE IF NOT EXISTS trusted_endpoints (
-  base_url    TEXT NOT NULL,
-  api_key_env TEXT NOT NULL,
-  trusted_at  TEXT NOT NULL,
-  PRIMARY KEY (base_url, api_key_env)
-);
-"""
-
-_TRUSTED_ENDPOINTS_SCHEMA = """
-CREATE TABLE IF NOT EXISTS trusted_endpoints (
-  base_url    TEXT NOT NULL,
-  api_key_env TEXT NOT NULL,
-  trusted_at  TEXT NOT NULL,
-  PRIMARY KEY (base_url, api_key_env)
-);
-"""
-
-_STATE_OUTCOMES = frozenset({"clean", "issues", "truncated"})
-_SEVERITIES = frozenset({"low", "medium", "high"})
-
-_SLUG_READABLE_LIMIT = 120
+def default_db_path(project_root: Path, home: Path | None = None) -> Path:
+    """Return ``~/.khorek/<readable-path>-<8 hex>.db`` for *project_root*."""
+    real = os.path.realpath(project_root)
+    digest = hashlib.sha256(real.encode("utf-8")).hexdigest()[:8]
+    base = home if home is not None else Path.home()
+    return base / ".khorek" / f"{_slug_readable(real)}-{digest}.db"
 
 
 def _canonical(path: Path) -> Path:
@@ -711,6 +638,79 @@ def _issue_from_row(row: sqlite3.Row) -> Issue:
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
     )
+
+
+# Schema versions below ``SCHEMA_VERSION`` that we know how to migrate from.
+# Every version in this tuple can reach ``SCHEMA_VERSION`` by applying
+# the migrations in :meth:`Database._migrate` in order.
+_KNOWN_OLDER_VERSIONS = (1, 2)
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+-- One row per explored (aspect, file) pair. Written after every explore.
+-- The pair's ``sha256`` is the single version token for its open issues: an
+-- issue is stale iff the file no longer matches this row's sha (or the file is
+-- missing).  A missing state row counts as fresh (a re-explore, not a prune).
+-- See the fix workflow for the full rule.
+CREATE TABLE IF NOT EXISTS file_aspect_state (
+  aspect_id TEXT NOT NULL,
+  path      TEXT NOT NULL,
+  sha256    TEXT NOT NULL,
+  outcome   TEXT NOT NULL CHECK (outcome IN ('clean', 'issues', 'truncated')),
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (aspect_id, path)
+);
+
+-- A row exists iff the issue is open.  There is no per-issue hash: the owning
+-- (aspect, path) state row's sha256 is the version token.
+CREATE TABLE IF NOT EXISTS issues (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  aspect_id   TEXT NOT NULL,
+  path        TEXT NOT NULL,
+  description TEXT NOT NULL,          -- free form, what is wrong
+  line_start  INTEGER NOT NULL,       -- 1-based line number (clamped upstream)
+  line_end    INTEGER NOT NULL,
+  severity    TEXT NOT NULL CHECK (severity IN ('low', 'medium', 'high')),
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  last_error  TEXT,
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_issues_aspect_path ON issues (aspect_id, path);
+CREATE INDEX IF NOT EXISTS idx_issues_path ON issues (path);
+CREATE INDEX IF NOT EXISTS idx_state_path ON file_aspect_state (path);
+
+-- One row per approved model endpoint: the trust gate for non-loopback
+-- base_urls.  ``base_url`` is stored with trailing slashes stripped only
+-- (no other normalization); ``api_key_env`` is '' when unset (never NULL —
+-- SQLite treats NULL primary keys as distinct).  Re-prompt whenever either
+-- field differs.
+CREATE TABLE IF NOT EXISTS trusted_endpoints (
+  base_url    TEXT NOT NULL,
+  api_key_env TEXT NOT NULL,
+  trusted_at  TEXT NOT NULL,
+  PRIMARY KEY (base_url, api_key_env)
+);
+"""
+
+_TRUSTED_ENDPOINTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS trusted_endpoints (
+  base_url    TEXT NOT NULL,
+  api_key_env TEXT NOT NULL,
+  trusted_at  TEXT NOT NULL,
+  PRIMARY KEY (base_url, api_key_env)
+);
+"""
+
+_STATE_OUTCOMES = frozenset({"clean", "issues", "truncated"})
+_SEVERITIES = frozenset({"low", "medium", "high"})
+
+_SLUG_READABLE_LIMIT = 120
 
 
 __all__ = [

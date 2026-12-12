@@ -43,23 +43,6 @@ class ReviewOutcome:
     summary: str
 
 
-def report_review_tool() -> Tool:
-    """The terminal ``report_review`` tool."""
-    return terminal_tool(
-        "report_review",
-        (
-            "Report your verdict on the fixer's change. Call with approved=true "
-            "only when the diff correctly and minimally resolves the stated "
-            "issue; with approved=false when it does not actually address the "
-            "issue, is not minimal, or introduces a clear defect. `summary` is "
-            "required in both cases: a short confirmation on approval, or a "
-            "concrete, actionable reason on rejection that is handed straight "
-            "back to the fixer. This must be your final call."
-        ),
-        ReviewReport,
-    )
-
-
 class ReviewerAgent:
     """Runs one bounded, read-only Reviewer round for one verified fix."""
 
@@ -94,6 +77,23 @@ class ReviewerAgent:
             reasoning_effort=self._config.reasoning_effort,
         ).data_of(ReviewReport)
         return ReviewOutcome(approved=data.approved, summary=data.summary.strip())
+
+
+def report_review_tool() -> Tool:
+    """The terminal ``report_review`` tool."""
+    return terminal_tool(
+        "report_review",
+        (
+            "Report your verdict on the fixer's change. Call with approved=true "
+            "only when the diff correctly and minimally resolves the stated "
+            "issue; with approved=false when it does not actually address the "
+            "issue, is not minimal, or introduces a clear defect. `summary` is "
+            "required in both cases: a short confirmation on approval, or a "
+            "concrete, actionable reason on rejection that is handed straight "
+            "back to the fixer. This must be your final call."
+        ),
+        ReviewReport,
+    )
 
 
 def _user_prompt(issue: Issue, diff: str, verify_status: list[str]) -> str:

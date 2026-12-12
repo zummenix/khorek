@@ -164,10 +164,6 @@ def fallback_failure_summary(failures: Sequence[Failure]) -> str:
     return trim_error(detail)
 
 
-_SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
-_UNKNOWN_SEVERITY_RANK = len(_SEVERITY_RANK)
-
-
 class _FixWorkflow:
     """Per-run agents, queue, and graph construction."""
 
@@ -675,6 +671,10 @@ class _FixWorkflow:
         graph.add_edge("success", "select")
         graph.add_edge("fail", "select")
         return graph
+
+
+_SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
+_UNKNOWN_SEVERITY_RANK = len(_SEVERITY_RANK)
 
 
 __all__ = [

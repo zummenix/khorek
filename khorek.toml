@@ -74,10 +74,20 @@ preferences. Assume the code is correct."""
 files = ["README.md", "docs/*.md", "AGENTS.md"]
 
 [[aspects]]
-id = "public-items-first"
+id = "file-layout"
 prompt = """
-Public items should come first in a file. Report one issue per file, so the
-Fixer agent reorganizes the whole file.
+Public items should come first in a file. The layout is:
+
+- imports
+- public constants
+- public classes and entities
+- public functions
+- private classes and entities
+- private functions
+- private constants
+- __all__
+
+Report one issue per file, so the Fixer agent reorganizes the whole file.
 """
 files = ["src/**/*.py"]
 
