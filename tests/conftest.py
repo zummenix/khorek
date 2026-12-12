@@ -53,7 +53,6 @@ DEFAULT_AGENTS: dict[str, dict[str, Any]] = {
     "aspect": {"max_handoffs": 3, "max_tool_calls": 20},
     "explorer": {"max_tool_calls": 20},
     "fixer": {"max_attempts": 3, "max_tool_calls": 20},
-    "verifier": {},
     "reviewer": {"reasoning_effort": "low", "max_handoffs": 2, "max_tool_calls": 20},
 }
 

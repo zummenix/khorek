@@ -1,4 +1,4 @@
-"""API-key redaction shared by the LLM client and the verifier.
+"""API-key redaction shared by the LLM client and the verification runner.
 
 Model replies, HTTP error bodies, tool arguments, and verification output can
 all reflect the resolved API key back at us.  Every place that stores or

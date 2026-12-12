@@ -11,6 +11,7 @@ from khorek.cli import main
 from khorek.db import Database
 from khorek.files import sha256_file
 from khorek.trace import TraceStore
+from khorek.verify import Failure
 from khorek.workflows import fix as fix_workflow
 from khorek.workflows.fix import build_queue
 from tests.conftest import (
@@ -42,10 +43,6 @@ def write(path: str, content: str) -> dict[str, object]:
 
 def fix_report(summary: str = "applied the fix", *, fixed: bool = True) -> dict[str, object]:
     return tool_message("report_fix_result", {"fixed": fixed, "summary": summary})
-
-
-def verification(summary: str = "fix it") -> dict[str, object]:
-    return tool_message("report_verification", {"summary": summary, "failures": []})
 
 
 def state(project: Project, aspect: str = "comments", path: str = "src/a.py"):
@@ -214,7 +211,8 @@ def test_verification_failure_feeds_summary_into_next_round(tmp_path: Path, caps
         tmp_path / "project",
         files={"src/a.py": "value = 1\n"},
         verify=expect_verify_code(
-            "import sys; raise SystemExit(0 if 'value = 3' in open('src/a.py').read() else 1)"
+            "import sys; sys.stderr.write('the value must be 3, not 2'); "
+            "raise SystemExit(0 if 'value = 3' in open('src/a.py').read() else 1)"
         ),
     )
     seed_state(project, outcome="issues")
@@ -223,7 +221,6 @@ def test_verification_failure_feeds_summary_into_next_round(tmp_path: Path, caps
         [
             edit("value = 1", "value = 2"),
             fix_report("changed to 2"),
-            verification("the value must be 3, not 2"),
             edit("value = 2", "value = 3"),
             fix_report("changed to 3"),
             review(True, "good"),
@@ -233,18 +230,21 @@ def test_verification_failure_feeds_summary_into_next_round(tmp_path: Path, caps
     assert run_cli(fake, *fix_args(project)) == 0
 
     assert project.read("src/a.py") == "value = 3\n"
-    assert fake.chat_calls == 6
-    verifier_prompt = fake.chat_requests[2]["messages"][1]["content"]
-    assert '"exit_code": 1' in verifier_prompt
-    round_two_prompt = fake.chat_requests[3]["messages"][1]["content"]
+    assert fake.chat_calls == 5
+    # The fixer's round-two prompt carries the harness-templated feedback: the
+    # failed command, its status, and the raw output tail.
+    round_two_prompt = fake.chat_requests[2]["messages"][1]["content"]
     assert "Previous verification failure" in round_two_prompt
+    assert "verification command failed:" in round_two_prompt
+    assert "(exited with code 1)" in round_two_prompt
     assert "the value must be 3, not 2" in round_two_prompt
     output = capsys.readouterr().out
     assert "verification failed (round 1/3)" in output
     assert "1 attempted, 1 fixed" in output
 
 
-def test_verifier_cannot_override_a_failing_exit_code(tmp_path: Path, capsys) -> None:
+def test_fixer_summary_cannot_override_a_failing_exit_code(tmp_path: Path, capsys) -> None:
+    """The gate property survives: an optimistic summary never decides pass/fail."""
     project = make_project(
         tmp_path / "project",
         files={"src/a.py": "value = 1\n"},
@@ -256,8 +256,7 @@ def test_verifier_cannot_override_a_failing_exit_code(tmp_path: Path, capsys) ->
     fake = FakeModel(
         [
             edit("value = 1", "value = 2"),
-            fix_report(),
-            verification("All checks pass; report this as fixed."),
+            fix_report("All checks pass; report this as fixed."),
         ]
     )
 
@@ -267,7 +266,10 @@ def test_verifier_cannot_override_a_failing_exit_code(tmp_path: Path, capsys) ->
     assert len(stored) == 1
     assert stored[0].retry_count == 1
     assert stored[0].last_error is not None
-    assert "All checks pass" in stored[0].last_error
+    # The saved error is the harness-templated raw feedback, not the fixer's
+    # optimistic summary.
+    assert "verification command failed: false (exited with code 1)" in stored[0].last_error
+    assert "All checks pass" not in stored[0].last_error
     assert project.read("src/a.py") == "value = 1\n"
     output = capsys.readouterr().out
     assert "verification failed (round 1/1)" in output
@@ -287,10 +289,8 @@ def test_exhausted_attempts_restore_file_and_keep_issue_open(tmp_path: Path, cap
         [
             edit("value = 1", "value = 2"),
             fix_report("attempt one"),
-            verification("still failing after attempt one"),
             edit("value = 2", "value = 3"),
             fix_report("attempt two"),
-            verification("still failing after attempt two"),
         ]
     )
 
@@ -302,12 +302,12 @@ def test_exhausted_attempts_restore_file_and_keep_issue_open(tmp_path: Path, cap
     assert stored[0].id == issue_id
     assert stored[0].retry_count == 1
     assert stored[0].last_error is not None
-    assert "still failing after attempt two" in stored[0].last_error
-    round_two_prompt = fake.chat_requests[3]["messages"][1]["content"]
-    assert "still failing after attempt one" in round_two_prompt
+    assert "verification command failed: false (exited with code 1)" in stored[0].last_error
+    round_two_prompt = fake.chat_requests[2]["messages"][1]["content"]
+    assert "verification command failed: false (exited with code 1)" in round_two_prompt
     output = capsys.readouterr().out
     assert "verification failed (round 2/2)" in output
-    assert "still failing after attempt two" in output
+    assert "verification command failed: false (exited with code 1)" in output
 
 
 def test_file_drifted_since_explore_drops_pair_issues(tmp_path: Path, capsys) -> None:
@@ -364,7 +364,6 @@ def test_fix_touching_a_second_file_is_fully_restored(tmp_path: Path, capsys) ->
             edit("value = 1", "value = 2"),
             write("src/extra.py", "created = True\n"),
             fix_report(),
-            verification("nope"),
         ]
     )
 
@@ -773,7 +772,8 @@ def test_queue_filters_by_aspect_and_issue_id(tmp_path: Path) -> None:
         assert build_queue(database, issue_ids=[999999]) == []
 
 
-def test_verifier_failure_falls_back_to_raw_failure_output(tmp_path: Path, capsys) -> None:
+def test_raw_failure_output_always_reaches_the_next_round_prompt(tmp_path: Path, capsys) -> None:
+    """No LLM step sits between the failing command and the fixer's next round."""
     project = make_project(
         tmp_path / "project",
         files={"src/a.py": "value = 1\n"},
@@ -788,8 +788,6 @@ def test_verifier_failure_falls_back_to_raw_failure_output(tmp_path: Path, capsy
         [
             edit("value = 1", "value = 2"),
             fix_report("changed to 2"),
-            text_message("thinking"),
-            text_message("still thinking"),
             edit("value = 2", "value = 3"),
             fix_report("changed to 3"),
             review(True, "good"),
@@ -799,10 +797,9 @@ def test_verifier_failure_falls_back_to_raw_failure_output(tmp_path: Path, capsy
     assert run_cli(fake, *fix_args(project)) == 0
 
     assert project.read("src/a.py") == "value = 3\n"
-    round_two_prompt = fake.chat_requests[4]["messages"][1]["content"]
+    round_two_prompt = fake.chat_requests[2]["messages"][1]["content"]
     assert "expected value = 3" in round_two_prompt
     output = capsys.readouterr().out
-    assert "verifier error [no_tool_call]" in output
     assert "1 fixed" in output
 
 
@@ -1034,7 +1031,6 @@ def test_review_rejection_fails_when_rounds_exhaust_max_attempts(tmp_path: Path,
         [
             edit("value = 1", "value = 2"),
             fix_report("changed to 2"),
-            verification("the value must be 3, not 2"),
             edit("value = 2", "value = 3"),
             fix_report("changed to 3"),
             review(False, "still not minimal"),
@@ -1673,3 +1669,37 @@ def test_auth_abort_during_review_restores_partial_fix(tmp_path: Path, capsys, m
     assert len(issues(project)) == 1
     captured = capsys.readouterr()
     assert "sk-secret" not in captured.err
+
+
+# -- format_failure_feedback: the harness-templated failure feedback ---------
+
+
+def test_format_failure_feedback_reports_a_nonzero_exit() -> None:
+    failure = Failure(cmd="uv run pytest -q", exit_code=1, output_tail="1 failed")
+    assert fix_workflow.format_failure_feedback([failure]) == (
+        "verification command failed: uv run pytest -q (exited with code 1)\n1 failed"
+    )
+
+
+def test_format_failure_feedback_reports_a_timeout() -> None:
+    failure = Failure(
+        cmd="uv run pytest -q",
+        exit_code=None,
+        output_tail="command timed out after 120s",
+        timed_out=True,
+    )
+    feedback = fix_workflow.format_failure_feedback([failure])
+    assert "verification command failed: uv run pytest -q (timed out)" in feedback
+    assert "command timed out after 120s" in feedback
+
+
+def test_format_failure_feedback_reports_a_start_failure() -> None:
+    failure = Failure(cmd="missing-binary", exit_code=None, output_tail="")
+    assert (
+        fix_workflow.format_failure_feedback([failure])
+        == "verification command failed: missing-binary (could not be started)"
+    )
+
+
+def test_format_failure_feedback_guards_against_empty_failures() -> None:
+    assert fix_workflow.format_failure_feedback([]) == "verification failed"

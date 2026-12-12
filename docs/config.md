@@ -110,9 +110,8 @@ A `401` or `403` is treated as unrecoverable:
   credential source to check;
 * mid-run: the run aborts immediately with a fatal `auth` error (exit 2),
   instead of turning the failure into a per-pair/per-issue error and burning
-  through the queue.  The fail-open paths in the fix workflow (reviewer error
-  treated as approved, verifier error falling back to raw output) never swallow
-  an `auth` error either.
+  through the queue.  The fail-open path in the fix workflow (reviewer error
+  treated as approved) never swallows an `auth` error either.
 
 Other statuses keep their existing behavior (warn-and-continue preflight,
 per-pair error).  `temperature` is omittable for endpoints that reject it (e.g.
@@ -171,24 +170,15 @@ own; it answers with plain text.
 
 ## [agents.fixer]
 
-The fixer agent rewrites one file to address one issue, in a bounded loop with a
-verifier in the loop.
+The fixer agent rewrites one file to address one issue, in a bounded loop gated
+by the deterministic verification checks; a failing check hands its raw output
+back to the fixer for the next round.
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `reasoning_effort` | string \| omit | *(inherit `[llm]`)* | Per-agent override of the `[llm]` reasoning level.  Omit to inherit. |
 | `max_attempts` | int | `3` | Maximum fix rounds per issue (`> 0`).  A round is one fix attempt (fix → verify → review); a verification failure or a reviewer rejection consumes a round.  The loop exits after this many rounds without an accepted fix. |
 | `max_tool_calls` | int | `20` | Maximum tool calls per fix round (`> 0`). |
-
-## [agents.verifier]
-
-The verifier summarizes failing verification output for the fixer.  Pass/fail
-is never model-decided — the configured `[[verify]]` commands decide it; the
-verifier only distils their output into an actionable summary.
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `reasoning_effort` | string \| omit | *(inherit `[llm]`)* | Per-agent override of the `[llm]` reasoning level.  Omit to inherit.  No budgets are configurable; the loop is fixed at 2 turns. |
 
 ## [agents.reviewer]
 
@@ -206,7 +196,7 @@ and either approves or rejects it with a reason handed back to the fixer.
 Deterministic, non-mutating commands run after each fix, in order, from the
 project root.  The run stops at the first failure; the exit code (or timeout)
 is authoritative and never model-decided.  The captured output tail is handed
-to the Verifier agent for summarising.  Commands come from the config only —
+to the fixer verbatim for the next round.  Commands come from the config only —
 the model can never choose or alter them.
 
 | Option | Type | Default | Description |

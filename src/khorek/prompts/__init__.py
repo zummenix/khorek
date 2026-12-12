@@ -7,7 +7,7 @@ from pathlib import Path
 
 def default_prompt(name: str) -> str:
     """Load a bundled prompt file (``aspect``, ``aspect_revalidate``,
-    ``explorer``, ``fixer``, ``verifier``, ``reviewer``)."""
+    ``explorer``, ``fixer``, ``reviewer``)."""
     path = _PROMPT_DIR / f"{name}.md"
     return path.read_text(encoding="utf-8")
 
