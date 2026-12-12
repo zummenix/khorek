@@ -259,7 +259,6 @@ def _prepare_run(
                     "aspect": config.agents.aspect.reasoning_effort,
                     "explorer": config.agents.explorer.reasoning_effort,
                     "fixer": config.agents.fixer.reasoning_effort,
-                    "verifier": config.agents.verifier.reasoning_effort,
                 },
                 "max_prompt_bytes": config.defaults.max_prompt_bytes,
                 "max_tool_output_bytes": config.defaults.max_tool_output_bytes,

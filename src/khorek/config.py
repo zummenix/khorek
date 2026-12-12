@@ -137,12 +137,6 @@ class FixerAgentConfig(_StrictModel):
     max_tool_calls: int = Field(default=DEFAULT_MAX_TOOL_CALLS, gt=0)
 
 
-class VerifierAgentConfig(_StrictModel):
-    """Verifier settings (used by the fix workflow)."""
-
-    reasoning_effort: str | None = None  # None = inherit [llm].reasoning_effort
-
-
 class ReviewerAgentConfig(_StrictModel):
     """Reviewer settings (used by the fix workflow)."""
 
@@ -157,7 +151,6 @@ class AgentsConfig(_StrictModel):
     aspect: AspectAgentConfig = Field(default_factory=AspectAgentConfig)
     explorer: ExplorerAgentConfig = Field(default_factory=ExplorerAgentConfig)
     fixer: FixerAgentConfig = Field(default_factory=FixerAgentConfig)
-    verifier: VerifierAgentConfig = Field(default_factory=VerifierAgentConfig)
     reviewer: ReviewerAgentConfig = Field(default_factory=ReviewerAgentConfig)
 
 
@@ -378,7 +371,6 @@ __all__ = [
     "ObserveConfig",
     "ReviewerAgentConfig",
     "VerifyCommand",
-    "VerifierAgentConfig",
     "load_config",
     "resolve_api_key",
     "resolve_config_path",

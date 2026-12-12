@@ -216,8 +216,8 @@ def test_timeout_output_is_redacted_before_the_tail(tmp_path: Path, monkeypatch)
 def test_json_escaped_key_is_redacted_from_failure_output(tmp_path: Path) -> None:
     """A key carried in JSON-escaped form in command output is still redacted.
 
-    Verifier output may be a JSON error log; a literal-only replacement
-    misses the escaped form and leaks it into the verifier prompt.
+    Verification output may be a JSON error log; a literal-only replacement
+    misses the escaped form and leaks it into the fixer prompt.
     """
     key = 'sk-"quoted"-secret'
     body = json.dumps({"error": f"leaked: {key}"})

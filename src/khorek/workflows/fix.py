@@ -10,9 +10,9 @@ Queues and round semantics are fixed as follows:
   and computed once per run;
 * a ``fixed: false`` report or a Fixer agent error ends the issue's attempts
   immediately; a *verification* failure consumes one of the remaining rounds and
-  feeds the Verifier summary into the next round, and a *review* rejection (the
-  model gate that runs only after the checks pass) consumes one round and one
-  hand-off and feeds the Reviewer's reason into the next round;
+  feeds the raw failing-command output into the next round, and a *review*
+  rejection (the model gate that runs only after the checks pass) consumes one
+  round and one hand-off and feeds the Reviewer's reason into the next round;
 * a ``fixed: true`` report that leaves every snapshotted file byte-identical is
   treated as a failed fix;
 * success deletes the issue, advances the stored hash of sibling open issues on
@@ -32,7 +32,6 @@ from langgraph.graph import END, StateGraph
 
 from khorek.agents.fixer import FixerAgent
 from khorek.agents.reviewer import ReviewerAgent
-from khorek.agents.verifier import VerifierAgent
 from khorek.config import ConfigError, resolve_api_key
 from khorek.context import AppContext
 from khorek.db import Database, Issue
@@ -152,16 +151,26 @@ def trim_error(text: str, limit: int = MAX_LAST_ERROR_CHARS) -> str:
     return "..." + stripped[-limit:]
 
 
-def fallback_failure_summary(failures: Sequence[Failure]) -> str:
-    """Raw failure text used when the Verifier itself fails."""
+def format_failure_feedback(failures: Sequence[Failure]) -> str:
+    """Harness-templated failure feedback for the fixer's next round.
+
+    The failure explanation is never model-written: a header names the failed
+    command and its status, then the raw (redacted, capped) output tail
+    follows verbatim.  Returned untrimmed; callers bound it as needed.
+    """
     if not failures:
         return "verification failed"
     first = failures[0]
-    status = "timed out" if first.exit_code is None else f"exited with code {first.exit_code}"
+    if first.timed_out:
+        status = "timed out"
+    elif first.exit_code is None:
+        status = "could not be started"
+    else:
+        status = f"exited with code {first.exit_code}"
     detail = f"verification command failed: {first.cmd} ({status})"
     if first.output_tail:
         detail = f"{detail}\n{first.output_tail}"
-    return trim_error(detail)
+    return detail
 
 
 class _FixWorkflow:
@@ -194,7 +203,6 @@ class _FixWorkflow:
         self._sha_cache: dict[str, str] = {}
         self.max_attempts = app.config.agents.fixer.max_attempts
         self.max_handoffs = app.config.agents.reviewer.max_handoffs
-        self.verifier = VerifierAgent(app.llm, config=app.config.agents.verifier)
         self.reviewer = ReviewerAgent(
             app.llm,
             project_root=app.project_root,
@@ -431,33 +439,23 @@ class _FixWorkflow:
                 "last_error": None,
             }
 
+        # No LLM call in the verify path: the raw failing-command output is
+        # the feedback.  ``previous_failure`` stays untrimmed (bounded at
+        # ~4.1 KB by the output-tail cap, well inside the fixer's 400 KB
+        # prompt budget); ``last_error`` keeps the DB's 2000-char cap.
         failures = result.failures
-        try:
-            summary = self.verifier.summarise(failures)
-        except AgentError as exc:
-            if exc.code == "auth":
-                self._restore_snapshot_before_abort(state)
-                raise
-            summary = fallback_failure_summary(failures)
-            self.app.reporter.message(
-                f"{self._label(issue)}: "
-                f"verifier error [{exc.code}]: {exc}; using raw failure output"
-            )
-        if not summary.strip():
-            summary = fallback_failure_summary(failures)
-        summary = trim_error(summary)
-
+        feedback = format_failure_feedback(failures)
         rounds = state.rounds + 1
-        status = "timeout" if failures and failures[0].exit_code is None else "failed"
+        status = "timeout" if failures and failures[0].timed_out else "failed"
         self.app.reporter.message(
             f"{self._label(issue)}: verification {status} (round {rounds}/{self.max_attempts})"
         )
         return {
             "verified": False,
             "rounds": rounds,
-            "previous_failure": summary,
+            "previous_failure": feedback,
             "previous_source": "verification",
-            "last_error": summary,
+            "last_error": trim_error(feedback),
         }
 
     def _review(self, state: FixState) -> dict[str, Any]:
@@ -681,7 +679,7 @@ __all__ = [
     "MAX_LAST_ERROR_CHARS",
     "FixState",
     "build_queue",
-    "fallback_failure_summary",
+    "format_failure_feedback",
     "run_fix",
     "trim_error",
 ]

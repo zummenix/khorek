@@ -29,9 +29,6 @@ max_tool_calls = 20
 max_attempts = 5
 max_tool_calls = 20
 
-[agents.verifier]
-reasoning_effort = "none"
-
 [agents.reviewer]
 max_handoffs = 2
 max_tool_calls = 20

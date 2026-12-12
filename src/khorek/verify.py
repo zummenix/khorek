@@ -2,7 +2,7 @@
 
 Pass/fail is never model-decided: the configured commands run in order in the
 project root and the exit code decides.  The run stops at the first failure and
-the captured output tail is handed to the Verifier agent for summarising.
+the captured output tail is handed to the fixer on the next round.
 
 Commands come from the config (``[[verify]]``) only; the model can never choose
 or alter them.
@@ -66,7 +66,7 @@ def run_commands(
     that command sets ``keep_api_key_env = true``.  ``api_key`` (the
     resolved key value) is redacted from failure and timeout output before
     the tail is taken, so a command that echoes the key cannot leak it into
-    the verifier prompt, the console, or the issue's saved error.
+    the fixer prompt, the console, or the issue's saved error.
     ``api_key_env=None`` (no key configured) changes nothing.
     """
     for command in commands:

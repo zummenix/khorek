@@ -11,7 +11,6 @@ from khorek.agents.aspect import report_issues_tool, report_revalidation_tool
 from khorek.agents.fixer import report_fix_result_tool
 from khorek.agents.reviewer import report_review_tool
 from khorek.agents.schema import flat_schema
-from khorek.agents.verifier import report_verification_tool
 from khorek.llm import Tool
 
 
@@ -81,7 +80,3 @@ def test_report_fix_result_parameters_are_ref_free() -> None:
 
 def test_report_review_parameters_are_ref_free() -> None:
     _assert_tool_parameters_are_flat(report_review_tool())
-
-
-def test_report_verification_parameters_are_ref_free() -> None:
-    _assert_tool_parameters_are_flat(report_verification_tool())
