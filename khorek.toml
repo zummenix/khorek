@@ -76,13 +76,14 @@ prompt = """
 Public items should come first in a file. The layout is:
 
 - imports
-- public constants
-- public classes and entities
-- public functions
-- private classes and entities
-- private functions
-- private constants
+- public items
+- private items
 - __all__
+
+Within the public and private groups the order is free, except where Python
+requires it: a definition must come before any module-level expression that
+uses it (a constant's value, a default argument, a base class, or a
+decorator).
 
 Report one issue per file, so the Fixer agent reorganizes the whole file.
 """
