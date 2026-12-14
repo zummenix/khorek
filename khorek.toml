@@ -85,7 +85,9 @@ requires it: a definition must come before any module-level expression that
 uses it (a constant's value, a default argument, a base class, or a
 decorator).
 
-Report one issue per file, so the Fixer agent reorganizes the whole file.
+If the file has a layout problem, report it as a single issue spanning the
+whole file, so the Fixer agent reorganizes the whole file. If the layout is
+already correct, report no issues at all.
 """
 files = ["src/**/*.py"]
 
