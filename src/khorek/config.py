@@ -154,16 +154,27 @@ class AgentsConfig(_StrictModel):
     reviewer: ReviewerAgentConfig = Field(default_factory=ReviewerAgentConfig)
 
 
-class VerifyCommand(_StrictModel):
-    """One non-mutating validation command run after a fix."""
+class CommandSpec(_StrictModel):
+    """One harness-run command: a shell command line with timeout and
+    credential-visibility settings.  The base of :class:`VerifyCommand` and
+    :class:`FixupCommand`; their field shapes are identical."""
 
     cmd: str = Field(min_length=1)
     timeout: float = Field(default=DEFAULT_VERIFY_TIMEOUT, gt=0.0)
-    # Verification commands never see the credential environment by default:
-    # the variable named by [llm] api_key_env is stripped from their
-    # environment.  ``keep_api_key_env = true`` keeps the variable (and the
-    # key it names) available to this command.
+    # Commands never see the credential environment by default: the variable
+    # named by [llm] api_key_env is stripped from their environment.
+    # ``keep_api_key_env = true`` keeps the variable (and the key it names)
+    # available to this command.
     keep_api_key_env: bool = False
+
+
+class VerifyCommand(CommandSpec):
+    """One non-mutating validation command run after a fix."""
+
+
+class FixupCommand(CommandSpec):
+    """One mutating command (formatter, lint autofixer, ...) run after the
+    fixer reports a fix and before verification."""
 
 
 class AspectConfig(_StrictModel):
@@ -183,6 +194,7 @@ class Config(_StrictModel):
     observe: ObserveConfig = Field(default_factory=ObserveConfig)
     agents: AgentsConfig = Field(default_factory=AgentsConfig)
     verify: list[VerifyCommand] = Field(default_factory=list)
+    fixup: list[FixupCommand] = Field(default_factory=list)
     aspects: list[AspectConfig] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -360,6 +372,7 @@ __all__ = [
     "AspectAgentConfig",
     "AspectConfig",
     "AgentsConfig",
+    "CommandSpec",
     "Config",
     "ConfigError",
     "DEFAULT_MAX_TOKENS",
@@ -367,6 +380,7 @@ __all__ = [
     "DefaultsConfig",
     "ExplorerAgentConfig",
     "FixerAgentConfig",
+    "FixupCommand",
     "LLMConfig",
     "ObserveConfig",
     "ReviewerAgentConfig",

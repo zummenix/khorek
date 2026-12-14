@@ -291,11 +291,12 @@ def _build_user_prompt(
         "",
     ]
     if previous_failure:
-        label = (
-            "Previous review rejection from the last attempt (verification passed):"
-            if previous_source == "review"
-            else "Previous verification failure from the last attempt:"
-        )
+        if previous_source == "review":
+            label = "Previous review rejection from the last attempt (verification passed):"
+        elif previous_source == "fixup":
+            label = "Previous fixup command failure from the last attempt:"
+        else:
+            label = "Previous verification failure from the last attempt:"
         parts.extend(
             [
                 label,

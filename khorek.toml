@@ -33,6 +33,14 @@ max_tool_calls = 20
 max_handoffs = 2
 max_tool_calls = 20
 
+[[fixup]]
+cmd = "uv run ruff format ."
+timeout = 60
+
+[[fixup]]
+cmd = "uv run ruff check . --fix"
+timeout = 60
+
 [[verify]]
 cmd = "uv run ruff format --check ."
 timeout = 120

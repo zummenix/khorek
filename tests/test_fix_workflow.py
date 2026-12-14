@@ -1671,6 +1671,154 @@ def test_auth_abort_during_review_restores_partial_fix(tmp_path: Path, capsys, m
     assert "sk-secret" not in captured.err
 
 
+# -- fixup: deterministic post-fix commands, before verification -------------
+#
+# After the fixer reports fixed=true with file changes, the configured [[fixup]]
+# commands run (formatters, lint autofixers, ...).  A passing run continues to
+# verification; a failing one feeds the raw failing-command output back to the
+# fixer under the "fixup" source label, consuming a shared max_attempts round.
+
+
+def test_fixup_commands_run_between_fix_and_verify(tmp_path: Path, capsys) -> None:
+    marker = tmp_path / "fixup-ran"
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "value = 1\n"},
+        verify=TRUE_VERIFY,
+        fixup=[
+            python_command(f"from pathlib import Path; Path({str(marker)!r}).write_text('ran')")
+        ],
+    )
+    seed_state(project, outcome="issues")
+    seed_issue(project)
+    fake = FakeModel([edit("value = 1", "value = 2"), fix_report("fixed"), review(True, "good")])
+
+    assert run_cli(fake, *fix_args(project)) == 0
+
+    assert marker.exists()
+    assert project.read("src/a.py") == "value = 2\n"
+    assert issues(project) == []
+    output = capsys.readouterr().out
+    assert "fix #1 comments src/a.py: fixed" in output
+    assert "1 attempted, 1 fixed" in output
+
+
+def test_fixup_failure_feeds_feedback_into_next_round(tmp_path: Path, capsys) -> None:
+    """A failing fixup command hands its raw output back under the fixup label."""
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "value = 1\n"},
+        verify=TRUE_VERIFY,
+        # The fixup passes only once the file holds value = 3.
+        fixup=expect_verify_code(
+            "import sys; sys.stderr.write('the formatter output'); "
+            "raise SystemExit(0 if 'value = 3' in open('src/a.py').read() else 1)"
+        ),
+    )
+    seed_state(project, outcome="issues")
+    seed_issue(project, description="value must be 3", line_start=1, line_end=1)
+    fake = FakeModel(
+        [
+            edit("value = 1", "value = 2"),
+            fix_report("changed to 2"),
+            edit("value = 2", "value = 3"),
+            fix_report("changed to 3"),
+            review(True, "good"),
+        ]
+    )
+
+    assert run_cli(fake, *fix_args(project)) == 0
+
+    assert project.read("src/a.py") == "value = 3\n"
+    assert issues(project) == []
+    # The fixer's round-two prompt carries the fixup-labeled, harness-templated
+    # feedback: the failed command, its status, and the raw output tail.
+    round_two_prompt = fake.chat_requests[2]["messages"][1]["content"]
+    assert "Previous fixup command failure" in round_two_prompt
+    assert "fixup command failed:" in round_two_prompt
+    assert "(exited with code 1)" in round_two_prompt
+    assert "the formatter output" in round_two_prompt
+    output = capsys.readouterr().out
+    assert "fixup failed (round 1/3)" in output
+    assert "1 attempted, 1 fixed" in output
+
+
+def test_fixup_exhaustion_restores_file_and_keeps_issue_open(tmp_path: Path, capsys) -> None:
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "value = 1\n"},
+        verify=TRUE_VERIFY,
+        fixup=[{"cmd": "false", "timeout": 10}],
+        agents={"fixer": {"max_attempts": 1}},
+    )
+    seed_state(project, outcome="issues")
+    issue_id = seed_issue(project)
+    fake = FakeModel([edit("value = 1", "value = 2"), fix_report("attempt one")])
+
+    assert run_cli(fake, *fix_args(project)) == 1
+
+    # The snapshot baseline survives the fixup mutations: the final restore
+    # reverts the fixer's edit, the issue stays open, retry_count bumps.
+    assert project.read("src/a.py") == "value = 1\n"
+    stored = issues(project)
+    assert len(stored) == 1
+    assert stored[0].id == issue_id
+    assert stored[0].retry_count == 1
+    assert stored[0].last_error is not None
+    assert "fixup command failed: false (exited with code 1)" in stored[0].last_error
+    output = capsys.readouterr().out
+    assert "fixup failed (round 1/1)" in output
+    assert "1 attempted, 0 fixed, 0 revalidated, 0 resolved, 1 failed" in output
+
+
+def test_fixup_mutations_are_reverted_on_failure(tmp_path: Path, capsys) -> None:
+    """A fixup command that mutates the file before failing is reverted."""
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "value = 1\n"},
+        verify=TRUE_VERIFY,
+        fixup=[
+            # Rewrites the file, then fails.
+            python_command(
+                "from pathlib import Path; p = Path('src/a.py'); "
+                "p.write_text(p.read_text() + 'formatted = True\\n'); "
+                "raise SystemExit(1)"
+            )
+        ],
+        agents={"fixer": {"max_attempts": 1}},
+    )
+    seed_state(project, outcome="issues")
+    seed_issue(project)
+    fake = FakeModel([edit("value = 1", "value = 2"), fix_report("attempt one")])
+
+    assert run_cli(fake, *fix_args(project)) == 1
+
+    # The snapshot baseline was taken before the fixer ran, so the restore
+    # reverts both the fixer's edit and the fixup command's mutation.
+    assert project.read("src/a.py") == "value = 1\n"
+    assert "fixup failed (round 1/1)" in capsys.readouterr().out
+
+
+def test_without_fixup_commands_the_fixup_step_is_skipped(tmp_path: Path, capsys) -> None:
+    """Absent/empty [[fixup]] means no fixup step at all."""
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "value = 1\n"},
+        verify=TRUE_VERIFY,
+    )
+    seed_state(project, outcome="issues")
+    seed_issue(project)
+    fake = FakeModel([edit("value = 1", "value = 2"), fix_report("fixed"), review(True, "good")])
+
+    assert run_cli(fake, *fix_args(project)) == 0
+
+    assert project.read("src/a.py") == "value = 2\n"
+    assert issues(project) == []
+    output = capsys.readouterr().out
+    assert "fixup" not in output
+    assert "1 attempted, 1 fixed" in output
+
+
 # -- format_failure_feedback: the harness-templated failure feedback ---------
 
 
@@ -1703,3 +1851,14 @@ def test_format_failure_feedback_reports_a_start_failure() -> None:
 
 def test_format_failure_feedback_guards_against_empty_failures() -> None:
     assert fix_workflow.format_failure_feedback([]) == "verification failed"
+
+
+def test_format_failure_feedback_names_the_fixup_source() -> None:
+    failure = Failure(cmd="uv run ruff format .", exit_code=1, output_tail="would reformat")
+    assert fix_workflow.format_failure_feedback([failure], source="fixup") == (
+        "fixup command failed: uv run ruff format . (exited with code 1)\nwould reformat"
+    )
+
+
+def test_format_failure_feedback_guards_against_empty_fixup_failures() -> None:
+    assert fix_workflow.format_failure_feedback([], source="fixup") == "fixup failed"

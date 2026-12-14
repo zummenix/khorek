@@ -124,6 +124,12 @@ def test_review_prompt_contains_issue_diff_and_verify_status(tmp_path: Path) -> 
     assert "- pytest -q : passed" in user_prompt
     assert "- ruff format --check . : passed" in user_prompt
     assert DIFF in user_prompt
+    # The reviewer knows the harness may run [[fixup]] commands after the
+    # fixer, so mechanical hunks are not a rejection reason; the rule lives
+    # in the system prompt (reviewer.md), not in the per-round user prompt.
+    system_prompt = fake.chat_requests[0]["messages"][0]["content"]
+    assert "fixup commands" in system_prompt
+    assert "non-minimal" in system_prompt
 
 
 def test_review_tool_set_is_read_only(tmp_path: Path) -> None:

@@ -1,11 +1,11 @@
-"""Deterministic verification command runner.
+"""Deterministic verification and fixup command runner.
 
 Pass/fail is never model-decided: the configured commands run in order in the
 project root and the exit code decides.  The run stops at the first failure and
 the captured output tail is handed to the fixer on the next round.
 
-Commands come from the config (``[[verify]]``) only; the model can never choose
-or alter them.
+Commands come from the config (``[[verify]]`` and ``[[fixup]]``) only; the model
+can never choose or alter them.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from khorek.config import VerifyCommand
+from khorek.config import CommandSpec
 from khorek.redact import redact_json_text
 
 FAILURE_OUTPUT_TAIL_CHARS = 4000
@@ -24,7 +24,7 @@ FAILURE_OUTPUT_TAIL_CHARS = 4000
 
 @dataclass(frozen=True)
 class Failure:
-    """One failed verification command."""
+    """One failed verification or fixup command."""
 
     cmd: str
     exit_code: int | None
@@ -54,7 +54,7 @@ def output_tail(text: str, limit: int = FAILURE_OUTPUT_TAIL_CHARS) -> str:
 
 def run_commands(
     project_root: Path,
-    commands: Sequence[VerifyCommand],
+    commands: Sequence[CommandSpec],
     *,
     api_key_env: str | None = None,
     api_key: str | None = None,

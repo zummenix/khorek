@@ -177,7 +177,7 @@ back to the fixer for the next round.
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `reasoning_effort` | string \| omit | *(inherit `[llm]`)* | Per-agent override of the `[llm]` reasoning level.  Omit to inherit. |
-| `max_attempts` | int | `3` | Maximum fix rounds per issue (`> 0`).  A round is one fix attempt (fix → verify → review); a verification failure or a reviewer rejection consumes a round.  The loop exits after this many rounds without an accepted fix. |
+| `max_attempts` | int | `3` | Maximum fix rounds per issue (`> 0`).  A round is one fix attempt (fix → fixup → verify → review, where fixup runs only when `[[fixup]]` commands are configured); a fixup or verification failure or a reviewer rejection consumes a round.  The loop exits after this many rounds without an accepted fix. |
 | `max_tool_calls` | int | `20` | Maximum tool calls per fix round (`> 0`). |
 
 ## [agents.reviewer]
@@ -204,6 +204,35 @@ the model can never choose or alter them.
 | `cmd` | string | *(required)* | Command line run with a shell (`shell=True`), e.g. `"uv run pytest -q"`. |
 | `timeout` | float | `120.0` | Per-command timeout in seconds (`> 0`).  A timeout is a failure with no exit code. |
 | `keep_api_key_env` | bool | `false` | Verification commands never see the credential environment by default: the variable named by `[llm] api_key_env` is stripped from their environment.  `true` keeps that variable, so the command sees the API key. |
+
+## [[fixup]]
+
+Deterministic, **mutating** commands — formatters, lint autofixers, import sorters —
+that run after the fixer reports a fix and before verification.  The field shape is
+identical to `[[verify]]`, and the commands run in order from the project root
+through the same runner: the run stops at the first failure, and the captured output
+tail is handed to the fixer verbatim for the next round, consuming one of the
+`max_attempts` rounds.  Absent or empty means no fixup step.
+
+```toml
+[[fixup]]
+cmd = "uv run ruff format ."      # required, non-empty
+# timeout = 120.0                  # optional; defaults to the verify timeout
+# keep_api_key_env = false         # optional; API-key env stripped by default
+
+[[fixup]]
+cmd = "uv run ruff check . --fix"
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `cmd` | string | *(required)* | Command line run with a shell (`shell=True`), e.g. `"uv run ruff format ."`. |
+| `timeout` | float | `120.0` | Per-command timeout in seconds (`> 0`).  A timeout is a failure with no exit code. |
+| `keep_api_key_env` | bool | `false` | Fixup commands never see the credential environment by default: the variable named by `[llm] api_key_env` is stripped from their environment.  `true` keeps that variable. |
+
+The commands are repo-wide: any *other* files they rewrite are invisible to the
+fix diff and are not reverted when the fix later fails.  They are safe only while
+the repo stays fully formatted and lint-clean.
 
 ## [[aspects]]
 

@@ -1,18 +1,22 @@
-"""Fix workflow: dequeue open issues, fix, verify, review, and roll back on failure.
+"""Fix workflow: dequeue open issues, fix, fixup, verify, review, and roll back on failure.
 
 Implemented as a LangGraph ``StateGraph`` with plain function nodes and
-conditional edges (``select -> fix -> verify -> review -> success|fail ->
-select``).  No checkpointer: the SQLite database is the source of truth.
+conditional edges (``select -> fix -> fixup -> verify -> review -> success|fail
+-> select``; ``fixup`` is skipped when no ``[[fixup]]`` commands are
+configured).  No checkpointer: the SQLite database is the source of truth.
 
 Queues and round semantics are fixed as follows:
 
 * the queue is ordered by ``retry_count ASC, severity DESC, created_at ASC``
   and computed once per run;
 * a ``fixed: false`` report or a Fixer agent error ends the issue's attempts
-  immediately; a *verification* failure consumes one of the remaining rounds and
-  feeds the raw failing-command output into the next round, and a *review*
-  rejection (the model gate that runs only after the checks pass) consumes one
-  round and one hand-off and feeds the Reviewer's reason into the next round;
+  immediately; a *fixup* failure (a configured ``[[fixup]]`` command failing
+  after the fixer reported a fix) consumes one of the remaining rounds and
+  feeds the raw failing-command output into the next round, a *verification*
+  failure consumes one of the remaining rounds and feeds the raw
+  failing-command output into the next round, and a *review* rejection (the
+  model gate that runs only after the checks pass) consumes one round and one
+  hand-off and feeds the Reviewer's reason into the next round;
 * a ``fixed: true`` report that leaves every snapshotted file byte-identical is
   treated as a failed fix;
 * success deletes the issue, advances the stored hash of sibling open issues on
@@ -62,6 +66,7 @@ class FixState:
     rounds: int = 0
     previous_failure: str | None = None
     previous_source: str | None = None
+    fixup_passed: bool | None = None
     verified: bool = False
     fix_fixed: bool = False
     fix_summary: str = ""
@@ -151,15 +156,17 @@ def trim_error(text: str, limit: int = MAX_LAST_ERROR_CHARS) -> str:
     return "..." + stripped[-limit:]
 
 
-def format_failure_feedback(failures: Sequence[Failure]) -> str:
+def format_failure_feedback(failures: Sequence[Failure], *, source: str = "verification") -> str:
     """Harness-templated failure feedback for the fixer's next round.
 
     The failure explanation is never model-written: a header names the failed
     command and its status, then the raw (redacted, capped) output tail
-    follows verbatim.  Returned untrimmed; callers bound it as needed.
+    follows verbatim.  *source* names the kind of command that failed
+    (``"verification"`` or ``"fixup"``) so the fixer can tell them apart.
+    Returned untrimmed; callers bound it as needed.
     """
     if not failures:
-        return "verification failed"
+        return f"{source} failed"
     first = failures[0]
     if first.timed_out:
         status = "timed out"
@@ -167,7 +174,7 @@ def format_failure_feedback(failures: Sequence[Failure]) -> str:
         status = "could not be started"
     else:
         status = f"exited with code {first.exit_code}"
-    detail = f"verification command failed: {first.cmd} ({status})"
+    detail = f"{source} command failed: {first.cmd} ({status})"
     if first.output_tail:
         detail = f"{detail}\n{first.output_tail}"
     return detail
@@ -210,7 +217,9 @@ class _FixWorkflow:
             defaults=app.config.defaults,
         )
         self._revalidator = Revalidator(app, {aspect.id: aspect for aspect in app.config.aspects})
-        self.recursion_limit = 100 + len(self.queue) * (3 * self.max_attempts + 6)
+        # The fixup node adds one more step per round when [[fixup]] commands
+        # are configured; the multiplier covers the widest graph.
+        self.recursion_limit = 100 + len(self.queue) * (4 * self.max_attempts + 6)
 
     # -- helpers -------------------------------------------------------
 
@@ -247,6 +256,7 @@ class _FixWorkflow:
             "rounds": 0,
             "previous_failure": None,
             "previous_source": None,
+            "fixup_passed": None,
             "verified": False,
             "fix_fixed": False,
             "fix_summary": "",
@@ -404,6 +414,48 @@ class _FixWorkflow:
             "fix_fixed": True,
             "fix_summary": outcome.summary,
             "content": content,
+        }
+
+    def _fixup(self, state: FixState) -> dict[str, Any]:
+        """Run the configured ``[[fixup]]`` commands after a reported fix.
+
+        Deterministic and mutating (formatters, lint autofixers, ...): they run
+        through the same runner as verification and stop at the first failure.
+        The snapshot baseline is untouched, so a failed fixup still lets the
+        final restore revert every mutation the commands made.
+        """
+        issue = state.current
+        assert issue is not None
+        try:
+            api_key = resolve_api_key(self.app.config.llm)
+        except ConfigError:
+            # Same guard as the verify path: only reachable when the variable
+            # disappears or is emptied mid-run.
+            api_key = None
+        result = run_commands(
+            self.app.project_root,
+            self.app.config.fixup,
+            api_key_env=self.app.config.llm.api_key_env,
+            api_key=api_key,
+        )
+        if result.passed:
+            return {"fixup_passed": True}
+
+        # No LLM call in the fixup path: the raw failing-command output is the
+        # feedback, bounded and labeled like a verification failure.
+        failures = result.failures
+        feedback = format_failure_feedback(failures, source="fixup")
+        rounds = state.rounds + 1
+        status = "timeout" if failures and failures[0].timed_out else "failed"
+        self.app.reporter.message(
+            f"{self._label(issue)}: fixup {status} (round {rounds}/{self.max_attempts})"
+        )
+        return {
+            "fixup_passed": False,
+            "rounds": rounds,
+            "previous_failure": feedback,
+            "previous_source": "fixup",
+            "last_error": trim_error(feedback),
         }
 
     def _verify(self, state: FixState) -> dict[str, Any]:
@@ -617,7 +669,19 @@ class _FixWorkflow:
         return "select"
 
     def _route_fix(self, state: FixState) -> str:
-        return "verify" if state.fix_fixed else "fail"
+        if not state.fix_fixed:
+            return "fail"
+        # No [[fixup]] commands configured -> no fixup step.
+        if not self.app.config.fixup:
+            return "verify"
+        return "fixup"
+
+    def _route_fixup(self, state: FixState) -> str:
+        if state.fixup_passed:
+            return "verify"
+        if state.rounds >= self.max_attempts:
+            return "fail"
+        return "fix"
 
     def _route_verify(self, state: FixState) -> str:
         if state.verified:
@@ -640,6 +704,7 @@ class _FixWorkflow:
         graph.add_node("prepare", self._prepare)
         graph.add_node("select", self._select)
         graph.add_node("fix", self._fix)
+        graph.add_node("fixup", self._fixup)
         graph.add_node("verify", self._verify)
         graph.add_node("review", self._review)
         graph.add_node("success", self._success)
@@ -654,7 +719,12 @@ class _FixWorkflow:
         graph.add_conditional_edges(
             "fix",
             self._route_fix,
-            {"verify": "verify", "fail": "fail"},
+            {"fixup": "fixup", "verify": "verify", "fail": "fail"},
+        )
+        graph.add_conditional_edges(
+            "fixup",
+            self._route_fixup,
+            {"verify": "verify", "fix": "fix", "fail": "fail"},
         )
         graph.add_conditional_edges(
             "verify",
