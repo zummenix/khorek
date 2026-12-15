@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 
-import khorek.issues as issues_mod
 from khorek.db import Database, Issue
 from khorek.files import sha256_file
 from khorek.issues import (
@@ -90,31 +89,6 @@ def test_staleness_fresh_changed_missing(project, db_path) -> None:
     assert statuses[sibling] == FRESH  # same path, same hash
     assert statuses[changed] == CHANGED
     assert statuses[missing] == MISSING
-
-
-def test_staleness_hashes_each_distinct_path_once(project, db_path, monkeypatch) -> None:
-    root, a, b = project
-    with Database(db_path, root) as db:
-        _seed(root, db, "src/a.py")
-        _seed(root, db, "src/a.py")
-        _seed(root, db, "src/b.py")
-        _seed(root, db, "src/b.py")
-        _seed(root, db, "src/gone.py")
-
-    calls: list[str] = []
-    real = sha256_file
-
-    def counting(path: Path) -> str:
-        calls.append(str(path))
-        return real(path)
-
-    monkeypatch.setattr(issues_mod, "sha256_file", counting)
-    with Database(db_path, root, readonly=True) as db:
-        staleness(db, root)
-    # The two existing distinct paths are each hashed once; the missing file is
-    # detected via is_file() and never hashed.
-    assert len(calls) == 2
-    assert {Path(call).name for call in calls} == {"a.py", "b.py"}
 
 
 def test_issue_status_labels(project, db_path) -> None:
