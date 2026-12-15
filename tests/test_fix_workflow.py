@@ -838,7 +838,7 @@ def test_one_failed_issue_does_not_abort_the_run(tmp_path: Path, capsys) -> None
     assert first != second
 
 
-def test_failed_round_state_is_reset_before_next_issue(tmp_path: Path, monkeypatch) -> None:
+def test_failed_round_state_is_reset_before_next_issue(tmp_path: Path, capsys) -> None:
     project = make_project(
         tmp_path / "project",
         files={"src/a.py": "alpha = 1\nbeta = 1\n"},
@@ -846,92 +846,55 @@ def test_failed_round_state_is_reset_before_next_issue(tmp_path: Path, monkeypat
     )
     seed_state(project, outcome="issues")
     first = seed_issue(project, description="alpha is wrong", line_start=1, line_end=1)
-    seed_issue(project, description="beta is wrong", line_start=2, line_end=2)
-
-    first_failure: dict[str, object] = {}
-    second_start: dict[str, object] = {}
-    original_select = fix_workflow._FixWorkflow._select
-    original_fail = fix_workflow._FixWorkflow._fail
-
-    def observe_select(self, current_state):
-        if current_state.index == 1:
-            second_start.update(
-                {
-                    key: getattr(current_state, key)
-                    for key in (
-                        "current",
-                        "snapshotter",
-                        "pre_fix_sha",
-                        "content",
-                        "new_sha",
-                        "rounds",
-                        "previous_failure",
-                        "previous_source",
-                        "verified",
-                        "fix_fixed",
-                        "fix_summary",
-                        "fix_error",
-                        "last_error",
-                        "handoffs",
-                        "review_approved",
-                        "review_summary",
-                        "review_error",
-                    )
-                }
-            )
-        return original_select(self, current_state)
-
-    def observe_fail(self, current_state):
-        if current_state.current is not None and current_state.current.id == first:
-            first_failure.update(
-                {
-                    "previous_failure": current_state.previous_failure,
-                    "rounds": current_state.rounds,
-                    "handoffs": current_state.handoffs,
-                }
-            )
-        return original_fail(self, current_state)
-
-    monkeypatch.setattr(fix_workflow._FixWorkflow, "_select", observe_select)
-    monkeypatch.setattr(fix_workflow._FixWorkflow, "_fail", observe_fail)
+    second = seed_issue(project, description="beta is wrong", line_start=2, line_end=2)
 
     fake = FakeModel(
         [
+            # The first issue exhausts its hand-off budget with two rejections.
             edit("alpha = 1", "alpha = 2"),
             fix_report("first attempt"),
             review(False, "first rejection"),
             edit("alpha = 2", "alpha = 3"),
             fix_report("second attempt"),
             review(False, "second rejection"),
+            # The second issue must start from a clean slate: its own
+            # hand-off counter restarts at 1, and the first issue's failure
+            # text must not leak into any of its prompts.
+            edit("beta = 1", "beta = 2"),
+            fix_report("beta attempt"),
+            review(False, "beta rejection"),
             fix_report("cannot fix beta", fixed=False),
         ]
     )
     assert run_cli(fake, *fix_args(project)) == 1
 
-    assert first_failure == {
-        "previous_failure": "second rejection",
-        "rounds": 2,
-        "handoffs": 2,
-    }
-    assert second_start == {
-        "current": None,
-        "snapshotter": None,
-        "pre_fix_sha": "",
-        "content": "",
-        "new_sha": "",
-        "rounds": 0,
-        "previous_failure": None,
-        "previous_source": None,
-        "verified": False,
-        "fix_fixed": False,
-        "fix_summary": "",
-        "fix_error": None,
-        "last_error": None,
-        "handoffs": 0,
-        "review_approved": False,
-        "review_summary": "",
-        "review_error": None,
-    }
+    # Both failures restored the file and kept the issues open.
+    assert project.read("src/a.py") == "alpha = 1\nbeta = 1\n"
+    stored = issues(project)
+    assert [entry.id for entry in stored] == [first, second]
+    assert [entry.retry_count for entry in stored] == [1, 1]
+    assert "second rejection" in (stored[0].last_error or "")
+    assert "beta rejection" in (stored[1].last_error or "")
+
+    output = capsys.readouterr().out
+    # The first issue burned both hand-offs ...
+    assert f"fix #{first} comments src/a.py: review rejected (handoff 1/2)" in output
+    assert f"fix #{first} comments src/a.py: review rejected (handoff 2/2)" in output
+    # ... and the second issue's counter restarted at 1 instead of continuing
+    # the first issue's count at 3.
+    assert f"fix #{second} comments src/a.py: review rejected (handoff 1/2)" in output
+    assert "handoff 3/2" not in output
+
+    # No request concerning the second issue carries the first issue's
+    # failure text: nothing leaked across the issue boundary.
+    second_issue_requests = [
+        request
+        for request in fake.chat_requests
+        if "beta is wrong" in request["messages"][1]["content"]
+    ]
+    assert second_issue_requests
+    for request in second_issue_requests:
+        assert "second rejection" not in request["messages"][1]["content"]
 
 
 def test_review_rejection_feeds_reason_back_and_retries(tmp_path: Path, capsys) -> None:
