@@ -11,6 +11,8 @@ A timed-out command is terminated as a whole process group: ``shell=True``
 commands do their real work in child processes (the formatter, the test
 runner, ...), and killing only the shell would leave those running — a
 mutating fixup could then overwrite restored files or race the next round.
+The same applies when the run is interrupted with Ctrl-C: the command's
+process group is killed before the interrupt is re-raised.
 """
 
 from __future__ import annotations
@@ -82,7 +84,9 @@ def run_commands(
 
     A timed-out command's whole process group is terminated and waited for
     before the timeout failure is returned, so no child process outlives the
-    run (see :func:`_terminate_process_group`).
+    run (see :func:`_terminate_process_group`).  The same cleanup runs when
+    the command is interrupted with Ctrl-C, before ``KeyboardInterrupt`` is
+    re-raised.
     """
     for command in commands:
         env: dict[str, str] | None = None
@@ -121,6 +125,9 @@ def run_commands(
                     Failure(cmd=command.cmd, exit_code=None, output_tail=tail, timed_out=True),
                 ),
             )
+        except KeyboardInterrupt:
+            _terminate_process_group(process)
+            raise
 
         if process.returncode != 0:
             combined = _redact_key(_combine(stdout, stderr), api_key)
@@ -167,7 +174,9 @@ def _terminate_process_group(process: subprocess.Popen[str]) -> None:
             pass
     try:
         process.communicate(timeout=_TERMINATE_WAIT_SECONDS)
-    except (subprocess.TimeoutExpired, OSError):
+    # Decoding the drained output can fail on invalid bytes: the text wrapper
+    # does not accept them, and cleanup discards its output anyway.
+    except (subprocess.TimeoutExpired, OSError, UnicodeDecodeError):
         pass
 
 

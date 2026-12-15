@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from khorek.config import VerifyCommand
 from khorek.verify import FAILURE_OUTPUT_TAIL_CHARS, output_tail, run_commands
@@ -63,15 +68,8 @@ def test_timeout_is_a_failure_without_an_exit_code(tmp_path: Path) -> None:
     assert "timed out" in failure.output_tail
 
 
-def _timed_out_writer(tmp_path: Path, background: bool) -> None:
-    """Run a timed-out command whose grandchild writer keeps the pipes open.
-
-    ``background`` puts the launcher itself in the background, so the shell
-    exits immediately (and is a zombie by the timeout) while the writer
-    stays alive and still holds the pipes.
-    """
-    marker = tmp_path / "writer.log"
-    writer = (
+def _endless_writer(marker: Path) -> str:
+    return (
         "import time\n"
         "from pathlib import Path\n"
         f"target = Path({str(marker)!r})\n"
@@ -80,6 +78,17 @@ def _timed_out_writer(tmp_path: Path, background: bool) -> None:
         "        handle.write('tick\\n')\n"
         "    time.sleep(0.05)\n"
     )
+
+
+def _timed_out_writer(tmp_path: Path, background: bool) -> None:
+    """Run a timed-out command whose grandchild writer keeps the pipes open.
+
+    ``background`` puts the launcher itself in the background, so the shell
+    exits immediately (and is a zombie by the timeout) while the writer
+    stays alive and still holds the pipes.
+    """
+    marker = tmp_path / "writer.log"
+    writer = _endless_writer(marker)
     launcher = (
         "import subprocess, sys, time\n"
         f"subprocess.Popen([sys.executable, '-c', {writer!r}])\n"
@@ -121,6 +130,65 @@ def test_timeout_kills_the_group_after_the_shell_exits(tmp_path: Path) -> None:
     fails on some platforms, so the group id must come from the pid directly.
     """
     _timed_out_writer(tmp_path, background=True)
+
+
+def test_keyboard_interrupt_kills_the_whole_process_group_and_reraises(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Ctrl-C must stop the command's whole group before propagating.
+
+    The command runs in its own session, so the terminal's SIGINT does not
+    reach it.  If ``KeyboardInterrupt`` escaped without killing the group, a
+    mutating fixup could keep writing after khorek exits.
+    """
+    marker = tmp_path / "writer.log"
+    writer = _endless_writer(marker)
+    launcher = (
+        "import subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {writer!r}])\n"
+        "time.sleep(60)\n"
+    )
+    real_popen = subprocess.Popen
+    started: list[subprocess.Popen[Any]] = []
+    interrupted = False
+
+    class InterruptingPopen:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.process = real_popen(*args, **kwargs)
+            self.pid = self.process.pid
+            started.append(self.process)
+
+        def communicate(self, timeout: float | None = None) -> tuple[Any, Any]:
+            nonlocal interrupted
+            if not interrupted:
+                interrupted = True
+                deadline = time.monotonic() + 5
+                while not marker.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert marker.exists()
+                raise KeyboardInterrupt
+            return self.process.communicate(timeout=timeout)
+
+        def kill(self) -> None:
+            self.process.kill()
+
+    monkeypatch.setattr(subprocess, "Popen", InterruptingPopen)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            run_commands(tmp_path, [command(python(launcher), timeout=30)])
+
+        size_at_return = marker.stat().st_size
+        time.sleep(0.5)
+        assert marker.stat().st_size == size_at_return
+    finally:
+        # Never leak the writer if the assertion or the interrupt path fails.
+        for process in started:
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                process.wait()
 
 
 def test_unstartable_command_is_reported_cleanly(tmp_path: Path) -> None:
@@ -286,6 +354,49 @@ def test_timeout_output_is_redacted_before_the_tail(tmp_path: Path, monkeypatch)
     assert failure.timed_out is True
     assert "[REDACTED]" in failure.output_tail
     assert "sk-secret" not in failure.output_tail
+
+
+def test_timeout_ignores_decoding_errors_while_draining_output(tmp_path: Path, monkeypatch) -> None:
+    """Invalid bytes in drained output must still return the timeout failure.
+
+    The cleanup drain uses the text-mode wrapper, which raises
+    ``UnicodeDecodeError`` on invalid bytes; that output is discarded, so the
+    decoding error must not escape instead of the timeout result.
+    """
+
+    class StubPopen:
+        pid = 2**31 - 1
+        calls = 0
+
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def communicate(self, timeout: float | None = None) -> tuple[None, None]:
+            type(self).calls += 1
+            if type(self).calls == 1:
+                raise subprocess.TimeoutExpired(
+                    cmd="stubbed-command",
+                    timeout=0.05 if timeout is None else timeout,
+                    output=b"bad: \xff\n",
+                    stderr=None,
+                )
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+        def kill(self) -> None:
+            pass
+
+    monkeypatch.setattr(subprocess, "Popen", StubPopen)
+    result = run_commands(
+        tmp_path,
+        [command(python("import time; time.sleep(5)"), timeout=0.05)],
+    )
+
+    assert result.passed is False
+    failure = result.failure
+    assert failure is not None
+    assert failure.timed_out is True
+    assert "timed out" in failure.output_tail
+    assert StubPopen.calls == 2
 
 
 def test_json_escaped_key_is_redacted_from_failure_output(tmp_path: Path) -> None:
