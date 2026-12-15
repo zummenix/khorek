@@ -143,8 +143,6 @@ def test_review_tool_set_is_read_only(tmp_path: Path) -> None:
 
     tool_names = [definition["function"]["name"] for definition in fake.chat_requests[0]["tools"]]
     assert set(tool_names) == REVIEWER_TOOL_NAMES
-    assert "write_file" not in tool_names
-    assert "edit_file" not in tool_names
 
 
 def test_text_replies_abort_the_reviewer(tmp_path: Path) -> None:

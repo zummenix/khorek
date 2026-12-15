@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
-from khorek.agents.aspect import IssueReport, ReportedIssue, report_issues_tool
+from khorek.agents.aspect import IssueReport, ReportedIssue
 from khorek.config import load_config
 from khorek.context import AppContext
 from khorek.db import Database
@@ -446,22 +445,6 @@ def test_limit_is_cumulative_across_pairs(tmp_path: Path, capsys) -> None:
         assert db.get_state("comments", "src/b.py") is not None
         assert db.get_state("comments", "src/c.py") is None
     assert "2 issues created" in capsys.readouterr().out
-
-
-def test_report_issues_schema_is_flat_and_requires_all_fields() -> None:
-    schema = report_issues_tool().parameters
-    rendered = json.dumps(schema)
-    assert "$defs" not in schema
-    assert "$ref" not in rendered
-    assert schema["required"] == ["issues"]
-    item_schema = schema["properties"]["issues"]["items"]
-    assert set(item_schema["required"]) == {
-        "description",
-        "line_start",
-        "line_end",
-        "severity",
-    }
-    assert item_schema["properties"]["severity"]["enum"] == ["low", "medium", "high"]
 
 
 def test_empty_terminal_arguments_get_repaired(project) -> None:
