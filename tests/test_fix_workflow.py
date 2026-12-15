@@ -1799,6 +1799,42 @@ def test_fixup_mutations_are_reverted_on_failure(tmp_path: Path, capsys) -> None
     assert "fixup failed (round 1/1)" in capsys.readouterr().out
 
 
+def test_fixup_undoing_every_change_fails_the_attempt(tmp_path: Path, capsys) -> None:
+    """A fixup that undoes every fixer edit fails the attempt, not success.
+
+    Verification would see the original bytes, and a reviewer approval (or a
+    fail-open reviewer error) would delete an issue the file never changed.
+    """
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "value = 1\n"},
+        verify=TRUE_VERIFY,
+        # The fixup commands succeed but rewrite the file back to the original.
+        fixup=[
+            python_command("from pathlib import Path; Path('src/a.py').write_text('value = 1\\n')")
+        ],
+    )
+    seed_state(project, outcome="issues")
+    issue_id = seed_issue(project)
+    fake = FakeModel([edit("value = 1", "value = 2"), fix_report("fixed")])
+
+    assert run_cli(fake, *fix_args(project)) == 1
+
+    # The attempt fails like any other failed fix: the issue stays open,
+    # retry_count bumps, and the reviewer is never consulted.
+    assert project.read("src/a.py") == "value = 1\n"
+    stored = issues(project)
+    assert len(stored) == 1
+    assert stored[0].id == issue_id
+    assert stored[0].retry_count == 1
+    assert stored[0].last_error is not None
+    assert "fixup commands removed every change" in stored[0].last_error
+    assert fake.chat_calls == 2  # the fixer's round only; no review call
+    output = capsys.readouterr().out
+    assert "failed: fixup commands removed every change the fixer made" in output
+    assert "1 attempted, 0 fixed, 0 revalidated, 0 resolved, 1 failed" in output
+
+
 def test_without_fixup_commands_the_fixup_step_is_skipped(tmp_path: Path, capsys) -> None:
     """Absent/empty [[fixup]] means no fixup step at all."""
     project = make_project(

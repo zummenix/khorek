@@ -6,11 +6,17 @@ the captured output tail is handed to the fixer on the next round.
 
 Commands come from the config (``[[verify]]`` and ``[[fixup]]``) only; the model
 can never choose or alter them.
+
+A timed-out command is terminated as a whole process group: ``shell=True``
+commands do their real work in child processes (the formatter, the test
+runner, ...), and killing only the shell would leave those running — a
+mutating fixup could then overwrite restored files or race the next round.
 """
 
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -20,6 +26,11 @@ from khorek.config import CommandSpec
 from khorek.redact import redact_json_text
 
 FAILURE_OUTPUT_TAIL_CHARS = 4000
+# Bound on the post-kill wait for a timed-out command's process group to
+# finish.  SIGKILL has landed by then, so the wait is only for the pipes to
+# reach EOF (every writer exited) and the child to be reaped; a writer that
+# escaped the group or is stuck in uninterruptible I/O must not hang the run.
+_TERMINATE_WAIT_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -68,22 +79,39 @@ def run_commands(
     the tail is taken, so a command that echoes the key cannot leak it into
     the fixer prompt, the console, or the issue's saved error.
     ``api_key_env=None`` (no key configured) changes nothing.
+
+    A timed-out command's whole process group is terminated and waited for
+    before the timeout failure is returned, so no child process outlives the
+    run (see :func:`_terminate_process_group`).
     """
     for command in commands:
         env: dict[str, str] | None = None
         if api_key_env is not None and not command.keep_api_key_env:
             env = {key: value for key, value in os.environ.items() if key != api_key_env}
         try:
-            completed = subprocess.run(
+            process = subprocess.Popen(
                 command.cmd,
                 shell=True,
                 cwd=project_root,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=command.timeout,
                 env=env,
+                # Its own session and process group, so a timeout can kill
+                # the command *and* everything it spawned (see below).
+                start_new_session=True,
             )
+        except OSError as exc:
+            note = f"command could not be started: {exc}"
+            return VerifyResult(
+                passed=False,
+                failures=(Failure(cmd=command.cmd, exit_code=None, output_tail=note),),
+            )
+
+        try:
+            stdout, stderr = process.communicate(timeout=command.timeout)
         except subprocess.TimeoutExpired as exc:
+            _terminate_process_group(process)
             partial = _redact_key(_combine(exc.stdout, exc.stderr), api_key)
             note = f"command timed out after {command.timeout:g}s"
             tail = output_tail(f"{partial}\n{note}" if partial else note)
@@ -93,27 +121,54 @@ def run_commands(
                     Failure(cmd=command.cmd, exit_code=None, output_tail=tail, timed_out=True),
                 ),
             )
-        except OSError as exc:
-            note = f"command could not be started: {exc}"
-            return VerifyResult(
-                passed=False,
-                failures=(Failure(cmd=command.cmd, exit_code=None, output_tail=note),),
-            )
 
-        if completed.returncode != 0:
-            combined = _redact_key(_combine(completed.stdout, completed.stderr), api_key)
+        if process.returncode != 0:
+            combined = _redact_key(_combine(stdout, stderr), api_key)
             tail = output_tail(combined)
             return VerifyResult(
                 passed=False,
                 failures=(
                     Failure(
                         cmd=command.cmd,
-                        exit_code=completed.returncode,
+                        exit_code=process.returncode,
                         output_tail=tail,
                     ),
                 ),
             )
     return VerifyResult(passed=True)
+
+
+def _terminate_process_group(process: subprocess.Popen[str]) -> None:
+    """Kill a timed-out command's whole process group and wait for it to finish.
+
+    ``shell=True`` runs the command line through a shell, so the real work
+    (the formatter, the test runner, ...) runs in child processes.  Killing
+    only the shell — what ``subprocess.run`` does — leaves those running: a
+    mutating fixup could then overwrite restored files after the run returned
+    or race the next fixer round.  The command was started in its own process
+    group (``start_new_session``), so the whole group is signalled at once;
+    the pipes are then drained to EOF, which proves every writer has exited
+    and reaps the child.  The drain is bounded: a writer that escaped the
+    group or is stuck in uninterruptible I/O must not hang the run, and the
+    caller already holds the partial output from the timeout exception.
+    """
+    # ``start_new_session`` makes the child the group leader, so its pid is
+    # the group id.  Do not look the group up with ``os.getpgid``: the shell
+    # may already have exited while its children still hold the pipes open,
+    # and the dead (zombie) leader makes ``getpgid`` fail on some platforms
+    # (e.g. macOS) even though the group is still alive.
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except OSError:
+        # The group is already gone: fall back to the direct child.
+        try:
+            process.kill()
+        except OSError:
+            pass
+    try:
+        process.communicate(timeout=_TERMINATE_WAIT_SECONDS)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
 
 
 def _redact_key(text: str, api_key: str | None) -> str:

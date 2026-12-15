@@ -6,6 +6,7 @@ import json
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from khorek.config import VerifyCommand
@@ -60,6 +61,66 @@ def test_timeout_is_a_failure_without_an_exit_code(tmp_path: Path) -> None:
     assert failure.exit_code is None
     assert failure.timed_out is True
     assert "timed out" in failure.output_tail
+
+
+def _timed_out_writer(tmp_path: Path, background: bool) -> None:
+    """Run a timed-out command whose grandchild writer keeps the pipes open.
+
+    ``background`` puts the launcher itself in the background, so the shell
+    exits immediately (and is a zombie by the timeout) while the writer
+    stays alive and still holds the pipes.
+    """
+    marker = tmp_path / "writer.log"
+    writer = (
+        "import time\n"
+        "from pathlib import Path\n"
+        f"target = Path({str(marker)!r})\n"
+        "while True:\n"
+        "    with target.open('a') as handle:\n"
+        "        handle.write('tick\\n')\n"
+        "    time.sleep(0.05)\n"
+    )
+    launcher = (
+        "import subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {writer!r}])\n"
+        "time.sleep(60)\n"
+    )
+    cmd = python(launcher)
+    if background:
+        cmd += " &"
+    result = run_commands(tmp_path, [command(cmd, timeout=1.5)])
+
+    assert result.passed is False
+    failure = result.failure
+    assert failure is not None
+    assert failure.timed_out is True
+
+    # The writer was alive and writing before the kill; once the timeout
+    # returns it must be gone for good — its marker stops growing.
+    assert marker.exists()
+    size_at_return = marker.stat().st_size
+    time.sleep(0.5)
+    assert marker.stat().st_size == size_at_return
+
+
+def test_timeout_kills_the_whole_process_group(tmp_path: Path) -> None:
+    """A timed-out command must not leave its child processes running.
+
+    ``shell=True`` runs the command through a shell, so the real work runs
+    as a grandchild.  Killing only the shell would leave a mutating fixup
+    running after the run returned, able to overwrite restored files or race
+    the next fixer round.
+    """
+    _timed_out_writer(tmp_path, background=False)
+
+
+def test_timeout_kills_the_group_after_the_shell_exits(tmp_path: Path) -> None:
+    """The shell may exit before the timeout while its children hold the pipes.
+
+    The shell is then a zombie: looking up its process group with ``getpgid``
+    fails on some platforms, so the group id must come from the pid directly.
+    """
+    _timed_out_writer(tmp_path, background=True)
 
 
 def test_unstartable_command_is_reported_cleanly(tmp_path: Path) -> None:
@@ -182,22 +243,36 @@ def test_failure_output_is_redacted_before_the_tail(tmp_path: Path) -> None:
 def test_timeout_output_is_redacted_before_the_tail(tmp_path: Path, monkeypatch) -> None:
     """A command that echoes the key and times out must not leak it either.
 
-    The subprocess is stubbed: a real 50 ms run is flaky on a loaded runner
-    (the child may not start and flush its output before the deadline).  The
-    real-subprocess timeout path stays covered by
-    ``test_timeout_is_a_failure_without_an_exit_code``.
+    The subprocess is stubbed: a real short-timeout run is flaky on a loaded
+    runner (the child may not start and flush its output before the
+    deadline).  The real-subprocess timeout path stays covered by
+    ``test_timeout_is_a_failure_without_an_exit_code`` and
+    ``test_timeout_kills_the_whole_process_group``.
     """
     monkeypatch.setenv("KHOREK_TEST_VERIFY_KEY", "sk-secret")
 
-    def stub_run(*_args: object, **_kwargs: object) -> None:
-        raise subprocess.TimeoutExpired(
-            cmd="stubbed-command",
-            timeout=0.05,
-            output=b"echo: sk-secret\n",
-            stderr=None,
-        )
+    class StubPopen:
+        """A process that only ever times out, echoing the key first."""
 
-    monkeypatch.setattr(subprocess, "run", stub_run)
+        # Beyond any real pid on a supported platform, so the post-timeout
+        # process-group kill finds nothing to signal.
+        pid = 2**31 - 1
+
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def communicate(self, timeout: float | None = None) -> tuple[None, None]:
+            raise subprocess.TimeoutExpired(
+                cmd="stubbed-command",
+                timeout=0.05 if timeout is None else timeout,
+                output=b"echo: sk-secret\n",
+                stderr=None,
+            )
+
+        def kill(self) -> None:
+            pass
+
+    monkeypatch.setattr(subprocess, "Popen", StubPopen)
     result = run_commands(
         tmp_path,
         [command(python("import time; time.sleep(5)"), timeout=0.05)],

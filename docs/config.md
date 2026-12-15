@@ -197,7 +197,8 @@ Deterministic, non-mutating commands run after each fix, in order, from the
 project root.  The run stops at the first failure; the exit code (or timeout)
 is authoritative and never model-decided.  The captured output tail is handed
 to the fixer verbatim for the next round.  Commands come from the config only —
-the model can never choose or alter them.
+the model can never choose or alter them.  A timed-out command's whole process
+group is terminated and waited for, so no child process outlives the run.
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -212,7 +213,9 @@ that run after the fixer reports a fix and before verification.  The field shape
 identical to `[[verify]]`, and the commands run in order from the project root
 through the same runner: the run stops at the first failure, and the captured output
 tail is handed to the fixer verbatim for the next round, consuming one of the
-`max_attempts` rounds.  Absent or empty means no fixup step.
+`max_attempts` rounds.  Absent or empty means no fixup step.  When the commands
+pass but undo every change the fixer made, the attempt fails as if the fixer had
+made no changes at all: the issue stays open.
 
 ```toml
 [[fixup]]

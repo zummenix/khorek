@@ -18,7 +18,8 @@ Queues and round semantics are fixed as follows:
   model gate that runs only after the checks pass) consumes one round and one
   hand-off and feeds the Reviewer's reason into the next round;
 * a ``fixed: true`` report that leaves every snapshotted file byte-identical is
-  treated as a failed fix;
+  treated as a failed fix — and so is a fix whose ``[[fixup]]`` commands undo
+  every change, leaving nothing to verify or review;
 * success deletes the issue, advances the stored hash of sibling open issues on
   the same path (so a second issue in the file is fixable), and marks the pair
   clean only when no open issue remains for (aspect, path);
@@ -423,9 +424,15 @@ class _FixWorkflow:
         through the same runner as verification and stop at the first failure.
         The snapshot baseline is untouched, so a failed fixup still lets the
         final restore revert every mutation the commands made.
+
+        When the commands pass but undo every edit the fixer made, the attempt
+        fails like the pre-fixup no-change guard: verification would see the
+        original bytes, and a reviewer approval (or a fail-open reviewer error)
+        would delete an issue the file never actually changed.
         """
         issue = state.current
-        assert issue is not None
+        snapshotter = state.snapshotter
+        assert issue is not None and snapshotter is not None
         try:
             api_key = resolve_api_key(self.app.config.llm)
         except ConfigError:
@@ -439,6 +446,15 @@ class _FixWorkflow:
             api_key=api_key,
         )
         if result.passed:
+            if not snapshotter.has_changes():
+                # The fixup commands undid every change the fixer made.  Force
+                # the exhaustion route (like the unreadable-fixed-file case in
+                # ``_verify``): restore, keep the issue open, record the error.
+                return {
+                    "fixup_passed": False,
+                    "fix_error": "fixup commands removed every change the fixer made",
+                    "rounds": self.max_attempts,
+                }
             return {"fixup_passed": True}
 
         # No LLM call in the fixup path: the raw failing-command output is the
