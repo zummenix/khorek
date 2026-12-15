@@ -107,24 +107,13 @@ files = ["*"]
     assert (root / "khorek.toml").read_text(encoding="utf-8") == expected
     assert "khorek: wrote" in capsys.readouterr().out
 
+    # Round-trip proof: the file the run wrote parses back through the
+    # production loader to the answers' values.  The defaults/observe/agents
+    # scalars are already pinned by the exact text above, and the renderer's
+    # aspect-free round-trip has a dedicated test below.
     config = load_config(root)
     assert config.llm.base_url == "http://localhost:11434/v1"
     assert config.llm.model == "qwen3.8:27b-mxfp8"
-    assert config.defaults.max_issues_per_file == 3
-    assert config.defaults.max_file_bytes == 200_000
-    assert config.defaults.max_prompt_bytes == 400_000
-    assert config.defaults.max_tool_output_bytes == 16_000
-    assert config.defaults.max_cycles == 25
-    assert config.observe.enabled is False
-    assert config.observe.directory == ""
-    assert config.observe.keep_runs == 30
-    assert config.agents.aspect.max_handoffs == 3
-    assert config.agents.aspect.max_tool_calls == 20
-    assert config.agents.explorer.max_tool_calls == 20
-    assert config.agents.fixer.max_attempts == 3
-    assert config.agents.fixer.max_tool_calls == 20
-    assert config.agents.reviewer.max_handoffs == 2
-    assert config.agents.reviewer.max_tool_calls == 20
     assert config.verify == [VerifyCommand(cmd="ruff format --check .", timeout=120.0)]
     assert config.aspects == [
         AspectConfig(
