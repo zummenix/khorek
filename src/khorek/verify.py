@@ -13,6 +13,10 @@ runner, ...), and killing only the shell would leave those running — a
 mutating fixup could then overwrite restored files or race the next round.
 The same applies when the run is interrupted with Ctrl-C: the command's
 process group is killed before the interrupt is re-raised.
+
+Output decoding is replacement-tolerant (``errors="replace"``): a command
+whose output carries invalid bytes still produces a normal failure or
+timeout result, never an escaping ``UnicodeDecodeError``.
 """
 
 from __future__ import annotations
@@ -87,6 +91,10 @@ def run_commands(
     run (see :func:`_terminate_process_group`).  The same cleanup runs when
     the command is interrupted with Ctrl-C, before ``KeyboardInterrupt`` is
     re-raised.
+
+    Output is decoded with replacement (``errors="replace"``): invalid bytes
+    never raise, so a command with undecodable output still produces a normal
+    failure or timeout result and follows the retry/rollback path.
     """
     for command in commands:
         env: dict[str, str] | None = None
@@ -100,6 +108,12 @@ def run_commands(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                # Invalid bytes become replacement characters instead of
+                # raising ``UnicodeDecodeError``: a command whose output
+                # cannot be decoded must still produce a normal failure (or
+                # timeout) result, so its mutations follow the retry/rollback
+                # path instead of escaping the runner.
+                errors="replace",
                 env=env,
                 # Its own session and process group, so a timeout can kill
                 # the command *and* everything it spawned (see below).
@@ -174,9 +188,10 @@ def _terminate_process_group(process: subprocess.Popen[str]) -> None:
             pass
     try:
         process.communicate(timeout=_TERMINATE_WAIT_SECONDS)
-    # Decoding the drained output can fail on invalid bytes: the text wrapper
-    # does not accept them, and cleanup discards its output anyway.
-    except (subprocess.TimeoutExpired, OSError, UnicodeDecodeError):
+    # The drain decodes with replacement (the Popen was created with
+    # ``errors="replace"``), so invalid bytes cannot raise here; the cleanup
+    # output is discarded anyway.
+    except (subprocess.TimeoutExpired, OSError):
         pass
 
 

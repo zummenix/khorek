@@ -1835,6 +1835,128 @@ def test_fixup_undoing_every_change_fails_the_attempt(tmp_path: Path, capsys) ->
     assert "1 attempted, 0 fixed, 0 revalidated, 0 resolved, 1 failed" in output
 
 
+def test_fixup_deleting_a_captured_file_fails_the_attempt(tmp_path: Path, capsys) -> None:
+    """A fixup that deletes a snapshotted file fails the attempt, not a crash.
+
+    The reviewer diff is built from every changed captured file; a deleted
+    one would raise ``FileNotFoundError`` inside the review node, bypassing
+    the fail node's restore and leaving the edits and the deletion on disk.
+    """
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "value = 1\n", "src/b.py": "other = 1\n"},
+        verify=TRUE_VERIFY,
+        fixup=[python_command("from pathlib import Path; Path('src/b.py').unlink()")],
+    )
+    seed_state(project, outcome="issues")
+    seed_issue(project)
+    fake = FakeModel(
+        [
+            edit("value = 1", "value = 2"),
+            edit("other = 1", "other = 2", path="src/b.py"),
+            fix_report("fixed both files"),
+        ]
+    )
+
+    assert run_cli(fake, *fix_args(project)) == 1
+
+    # Both the fixer's edits are reverted and the deleted file is back.
+    assert project.read("src/a.py") == "value = 1\n"
+    assert project.read("src/b.py") == "other = 1\n"
+    stored = issues(project)
+    assert len(stored) == 1
+    assert stored[0].retry_count == 1
+    assert stored[0].last_error is not None
+    assert "removed a captured file: src/b.py" in stored[0].last_error
+    # The reviewer was never consulted: the fixup guard failed the attempt.
+    assert fake.chat_calls == 3
+
+
+def test_fixup_deleting_the_issue_file_fails_the_attempt(tmp_path: Path) -> None:
+    """The same guard covers the issue's own file, not just secondaries."""
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "value = 1\n"},
+        verify=TRUE_VERIFY,
+        fixup=[python_command("from pathlib import Path; Path('src/a.py').unlink()")],
+    )
+    seed_state(project, outcome="issues")
+    seed_issue(project)
+    fake = FakeModel([edit("value = 1", "value = 2"), fix_report("fixed")])
+
+    assert run_cli(fake, *fix_args(project)) == 1
+
+    assert project.read("src/a.py") == "value = 1\n"
+    stored = issues(project)
+    assert len(stored) == 1
+    assert stored[0].retry_count == 1
+    assert "removed a captured file: src/a.py" in (stored[0].last_error or "")
+    assert fake.chat_calls == 2  # the fixer's round only; no review call
+
+
+def test_verify_deleting_a_captured_file_fails_the_attempt(tmp_path: Path) -> None:
+    """A verification command that deletes a captured file fails the attempt.
+
+    The same diff-building crash is reachable through ``[[verify]]`` commands,
+    so the guard runs after verification too.
+    """
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "value = 1\n", "src/b.py": "other = 1\n"},
+        verify=[python_command("from pathlib import Path; Path('src/b.py').unlink()")],
+    )
+    seed_state(project, outcome="issues")
+    seed_issue(project)
+    fake = FakeModel(
+        [
+            edit("value = 1", "value = 2"),
+            edit("other = 1", "other = 2", path="src/b.py"),
+            fix_report("fixed both files"),
+        ]
+    )
+
+    assert run_cli(fake, *fix_args(project)) == 1
+
+    assert project.read("src/a.py") == "value = 1\n"
+    assert project.read("src/b.py") == "other = 1\n"
+    stored = issues(project)
+    assert len(stored) == 1
+    assert stored[0].retry_count == 1
+    assert "removed a captured file: src/b.py" in (stored[0].last_error or "")
+    assert fake.chat_calls == 3  # no review call
+
+
+def test_fixup_deleting_a_fixer_created_file_is_not_a_failure(tmp_path: Path) -> None:
+    """A created-then-deleted file matches its captured original: no failure.
+
+    The snapshot of a file the fixer created records its absence; the fixup
+    deleting it returns the path to that original state, so there is nothing
+    to restore and nothing unreadable to build a diff from.
+    """
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "value = 1\n"},
+        verify=TRUE_VERIFY,
+        fixup=[python_command("from pathlib import Path; Path('src/extra.py').unlink()")],
+    )
+    seed_state(project, outcome="issues")
+    seed_issue(project)
+    fake = FakeModel(
+        [
+            edit("value = 1", "value = 2"),
+            write("src/extra.py", "created = True\n"),
+            fix_report("fixed"),
+            review(True, "good"),
+        ]
+    )
+
+    assert run_cli(fake, *fix_args(project)) == 0
+
+    assert project.read("src/a.py") == "value = 2\n"
+    assert not project.exists("src/extra.py")
+    assert issues(project) == []
+
+
 def test_without_fixup_commands_the_fixup_step_is_skipped(tmp_path: Path, capsys) -> None:
     """Absent/empty [[fixup]] means no fixup step at all."""
     project = make_project(

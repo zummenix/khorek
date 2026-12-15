@@ -215,7 +215,10 @@ through the same runner: the run stops at the first failure, and the captured ou
 tail is handed to the fixer verbatim for the next round, consuming one of the
 `max_attempts` rounds.  Absent or empty means no fixup step.  When the commands
 pass but undo every change the fixer made, the attempt fails as if the fixer had
-made no changes at all: the issue stays open.
+made no changes at all: the issue stays open.  An attempt also fails when a
+fixup or verification command deletes a file the attempt captured — the issue's
+file or one the fixer edited: the reviewer diff could not be built, so
+everything is restored and the issue stays open.
 
 ```toml
 [[fixup]]

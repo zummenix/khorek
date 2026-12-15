@@ -19,7 +19,8 @@ Queues and round semantics are fixed as follows:
   hand-off and feeds the Reviewer's reason into the next round;
 * a ``fixed: true`` report that leaves every snapshotted file byte-identical is
   treated as a failed fix — and so is a fix whose ``[[fixup]]`` commands undo
-  every change, leaving nothing to verify or review;
+  every change, or whose fixup or verification commands delete a captured
+  file, leaving nothing to verify or review;
 * success deletes the issue, advances the stored hash of sibling open issues on
   the same path (so a second issue in the file is fixable), and marks the pair
   clean only when no open issue remains for (aspect, path);
@@ -429,6 +430,10 @@ class _FixWorkflow:
         fails like the pre-fixup no-change guard: verification would see the
         original bytes, and a reviewer approval (or a fail-open reviewer error)
         would delete an issue the file never actually changed.
+
+        A command that deletes a captured file fails the attempt the same way:
+        the reviewer diff is built from every changed captured file, and an
+        unreadable one would crash the review node outside the restore path.
         """
         issue = state.current
         snapshotter = state.snapshotter
@@ -455,6 +460,17 @@ class _FixWorkflow:
                     "fix_error": "fixup commands removed every change the fixer made",
                     "rounds": self.max_attempts,
                 }
+            broken = _unreadable_changes(snapshotter)
+            if broken:
+                # A fixup command deleted (or made unreadable) a file the
+                # snapshot captured: the reviewer diff could not be built, and
+                # the crash would bypass the fail node's restore.  Force the
+                # exhaustion route, same as the no-change guard above.
+                return {
+                    "fixup_passed": False,
+                    "fix_error": f"fixup commands removed a captured file: {', '.join(broken)}",
+                    "rounds": self.max_attempts,
+                }
             return {"fixup_passed": True}
 
         # No LLM call in the fixup path: the raw failing-command output is the
@@ -476,7 +492,8 @@ class _FixWorkflow:
 
     def _verify(self, state: FixState) -> dict[str, Any]:
         issue = state.current
-        assert issue is not None
+        snapshotter = state.snapshotter
+        assert issue is not None and snapshotter is not None
         try:
             api_key = resolve_api_key(self.app.config.llm)
         except ConfigError:
@@ -499,6 +516,16 @@ class _FixWorkflow:
                 return {
                     "verified": False,
                     "last_error": f"cannot read fixed file {issue.path}: {exc}",
+                    "rounds": self.max_attempts,
+                }
+            broken = _unreadable_changes(snapshotter)
+            if broken:
+                # A verification command deleted (or made unreadable) a file
+                # the snapshot captured: the reviewer diff could not be built.
+                # Same exhaustion route as the unreadable-fixed-file case.
+                return {
+                    "verified": False,
+                    "last_error": f"verification removed a captured file: {', '.join(broken)}",
                     "rounds": self.max_attempts,
                 }
             return {
@@ -759,6 +786,29 @@ class _FixWorkflow:
 
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
 _UNKNOWN_SEVERITY_RANK = len(_SEVERITY_RANK)
+
+
+def _unreadable_changes(snapshotter: Snapshotter) -> list[str]:
+    """Return the project-relative paths of changed captured files that
+    cannot be read.
+
+    A fixup or verification command can delete (or make unreadable) a file
+    the snapshot captured before the fixer ran.  ``format_changes`` reads
+    every changed captured file to build the reviewer diff, so an unreadable
+    one would raise ``OSError`` inside the ``review`` node — bypassing the
+    ``fail`` node's restore and leaving the edits and the deletion on disk.
+    Callers check before accepting a fixup or a verification and fail the
+    attempt through the normal route instead.  A file the fixer *created*
+    that a command then deletes is not reported: it matches its captured
+    original (absence) and is not part of the diff.
+    """
+    broken: list[str] = []
+    for change in snapshotter.changes():
+        try:
+            read_text_file(change.path)
+        except OSError:
+            broken.append(change.path.relative_to(snapshotter.project_root).as_posix())
+    return broken
 
 
 __all__ = [

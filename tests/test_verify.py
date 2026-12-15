@@ -356,47 +356,52 @@ def test_timeout_output_is_redacted_before_the_tail(tmp_path: Path, monkeypatch)
     assert "sk-secret" not in failure.output_tail
 
 
-def test_timeout_ignores_decoding_errors_while_draining_output(tmp_path: Path, monkeypatch) -> None:
-    """Invalid bytes in drained output must still return the timeout failure.
+def test_undecodable_output_with_a_nonzero_exit_is_a_normal_failure(tmp_path: Path) -> None:
+    """Invalid bytes must not escape as ``UnicodeDecodeError`` on the failure path.
 
-    The cleanup drain uses the text-mode wrapper, which raises
-    ``UnicodeDecodeError`` on invalid bytes; that output is discarded, so the
-    decoding error must not escape instead of the timeout result.
+    A command that emits undecodable output and exits nonzero has to produce
+    the regular command failure (exit code plus output tail), so the workflow
+    records the failed attempt and rolls it back instead of crashing with the
+    command's mutations left on disk.  The runner decodes with replacement, so
+    the invalid byte becomes a replacement character in the tail.
     """
-
-    class StubPopen:
-        pid = 2**31 - 1
-        calls = 0
-
-        def __init__(self, *_args: object, **_kwargs: object) -> None:
-            pass
-
-        def communicate(self, timeout: float | None = None) -> tuple[None, None]:
-            type(self).calls += 1
-            if type(self).calls == 1:
-                raise subprocess.TimeoutExpired(
-                    cmd="stubbed-command",
-                    timeout=0.05 if timeout is None else timeout,
-                    output=b"bad: \xff\n",
-                    stderr=None,
-                )
-            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
-
-        def kill(self) -> None:
-            pass
-
-    monkeypatch.setattr(subprocess, "Popen", StubPopen)
-    result = run_commands(
-        tmp_path,
-        [command(python("import time; time.sleep(5)"), timeout=0.05)],
+    payload = b"bad: \xff\n"
+    code = (
+        f"import sys; sys.stdout.buffer.write({payload!r}); sys.stdout.buffer.flush(); sys.exit(3)"
     )
+    result = run_commands(tmp_path, [command(python(code))])
+
+    assert result.passed is False
+    failure = result.failure
+    assert failure is not None
+    assert failure.exit_code == 3
+    assert failure.timed_out is False
+    assert "bad:" in failure.output_tail
+
+
+def test_timeout_with_undecodable_output_still_returns_the_timeout_failure(
+    tmp_path: Path,
+) -> None:
+    """Invalid bytes during a timed-out run must not escape the cleanup drain.
+
+    The command writes undecodable output, then hangs; the timeout kills its
+    process group and drains the pipes.  Decoding uses replacement, so the
+    run returns the timeout failure instead of raising ``UnicodeDecodeError``
+    from the cleanup.
+    """
+    payload = b"bad: \xff\n"
+    code = (
+        f"import sys, time; sys.stdout.buffer.write({payload!r}); "
+        "sys.stdout.buffer.flush(); time.sleep(30)"
+    )
+    result = run_commands(tmp_path, [command(python(code), timeout=0.5)])
 
     assert result.passed is False
     failure = result.failure
     assert failure is not None
     assert failure.timed_out is True
+    assert failure.exit_code is None
     assert "timed out" in failure.output_tail
-    assert StubPopen.calls == 2
 
 
 def test_json_escaped_key_is_redacted_from_failure_output(tmp_path: Path) -> None:
