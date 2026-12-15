@@ -219,6 +219,7 @@ def write_config(
     defaults: dict[str, Any] | None = None,
     agents: dict[str, dict[str, Any]] | None = None,
     verify: Sequence[dict[str, Any]] | None = None,
+    fixup: Sequence[dict[str, Any]] | None = None,
     observe: dict[str, Any] | None = None,
 ) -> Path:
     """Write a valid khorek.toml, merging test overrides into the defaults."""
@@ -246,6 +247,10 @@ def write_config(
         lines.extend(["", "[[verify]]"])
         lines.extend(f"{key} = {_toml_value(value)}" for key, value in command.items())
 
+    for command in fixup or []:
+        lines.extend(["", "[[fixup]]"])
+        lines.extend(f"{key} = {_toml_value(value)}" for key, value in command.items())
+
     for aspect in aspect_values:
         lines.extend(["", "[[aspects]]"])
         for key, value in aspect.items():
@@ -265,6 +270,7 @@ def make_project(
     defaults: dict[str, Any] | None = None,
     agents: dict[str, dict[str, Any]] | None = None,
     verify: Sequence[dict[str, Any]] | None = None,
+    fixup: Sequence[dict[str, Any]] | None = None,
     observe: dict[str, Any] | None = None,
 ) -> Project:
     """Create a tmp project with a config and files."""
@@ -281,6 +287,7 @@ def make_project(
         defaults=defaults,
         agents=agents,
         verify=verify,
+        fixup=fixup,
         observe=observe,
     )
     return project

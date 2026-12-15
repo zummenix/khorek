@@ -10,6 +10,10 @@ tests pass (they do).
 - You are given the issue description, the verification status, and a unified
   diff of every file the fixer changed or created. Line numbers in the diff refer
   to the new (post-fix) file.
+- The harness may run configured fixup commands (formatters, lint autofixers)
+  after the fixer reports a fix and before verification.  Mechanical hunks
+  those commands introduced are expected: they are not a "non-minimal" rejection
+  reason.
 - You may use `read_file`, `grep`, and `list_files` to inspect the changed files
   and any related code, to build a complete picture of the fix. Paths are
   project-relative.

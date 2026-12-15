@@ -203,6 +203,33 @@ def test_fixer_prompt_has_issue_file_snippet_and_previous_failure(tmp_path: Path
     assert {"grep", "list_files", "ask_explorer"}.isdisjoint(tool_names)
 
 
+def test_fixer_prompt_labels_a_fixup_failure(tmp_path: Path) -> None:
+    project = make_project(tmp_path / "project", files={"src/a.py": "one\ntwo\nthree\n"})
+    fake = FakeModel([tool_message("report_fix_result", {"fixed": False, "summary": "cannot fix"})])
+    client = _client(fake)
+    try:
+        agent = FixerAgent(
+            client,
+            project_root=project.root,
+            config=FixerAgentConfig(),
+            defaults=DefaultsConfig(),
+            snapshotter=Snapshotter(project.root),
+        )
+        agent.fix(
+            _issue(),
+            "src/a.py",
+            "one\ntwo\nthree\n",
+            previous_failure="fixup command failed: ruff format (exited with code 1)",
+            previous_source="fixup",
+        )
+    finally:
+        client.close()
+
+    user_prompt = fake.chat_requests[0]["messages"][1]["content"]
+    assert "Previous fixup command failure from the last attempt:" in user_prompt
+    assert "fixup command failed: ruff format (exited with code 1)" in user_prompt
+
+
 def test_fixer_agent_edits_through_tool_calls(tmp_path: Path) -> None:
     project = make_project(tmp_path / "project", files={"src/a.py": "value = 1\n"})
     fake = FakeModel(

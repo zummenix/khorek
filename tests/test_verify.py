@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from khorek.config import VerifyCommand
 from khorek.verify import FAILURE_OUTPUT_TAIL_CHARS, output_tail, run_commands
@@ -60,6 +66,129 @@ def test_timeout_is_a_failure_without_an_exit_code(tmp_path: Path) -> None:
     assert failure.exit_code is None
     assert failure.timed_out is True
     assert "timed out" in failure.output_tail
+
+
+def _endless_writer(marker: Path) -> str:
+    return (
+        "import time\n"
+        "from pathlib import Path\n"
+        f"target = Path({str(marker)!r})\n"
+        "while True:\n"
+        "    with target.open('a') as handle:\n"
+        "        handle.write('tick\\n')\n"
+        "    time.sleep(0.05)\n"
+    )
+
+
+def _timed_out_writer(tmp_path: Path, background: bool) -> None:
+    """Run a timed-out command whose grandchild writer keeps the pipes open.
+
+    ``background`` puts the launcher itself in the background, so the shell
+    exits immediately (and is a zombie by the timeout) while the writer
+    stays alive and still holds the pipes.
+    """
+    marker = tmp_path / "writer.log"
+    writer = _endless_writer(marker)
+    launcher = (
+        "import subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {writer!r}])\n"
+        "time.sleep(60)\n"
+    )
+    cmd = python(launcher)
+    if background:
+        cmd += " &"
+    result = run_commands(tmp_path, [command(cmd, timeout=1.5)])
+
+    assert result.passed is False
+    failure = result.failure
+    assert failure is not None
+    assert failure.timed_out is True
+
+    # The writer was alive and writing before the kill; once the timeout
+    # returns it must be gone for good — its marker stops growing.
+    assert marker.exists()
+    size_at_return = marker.stat().st_size
+    time.sleep(0.5)
+    assert marker.stat().st_size == size_at_return
+
+
+def test_timeout_kills_the_whole_process_group(tmp_path: Path) -> None:
+    """A timed-out command must not leave its child processes running.
+
+    ``shell=True`` runs the command through a shell, so the real work runs
+    as a grandchild.  Killing only the shell would leave a mutating fixup
+    running after the run returned, able to overwrite restored files or race
+    the next fixer round.
+    """
+    _timed_out_writer(tmp_path, background=False)
+
+
+def test_timeout_kills_the_group_after_the_shell_exits(tmp_path: Path) -> None:
+    """The shell may exit before the timeout while its children hold the pipes.
+
+    The shell is then a zombie: looking up its process group with ``getpgid``
+    fails on some platforms, so the group id must come from the pid directly.
+    """
+    _timed_out_writer(tmp_path, background=True)
+
+
+def test_keyboard_interrupt_kills_the_whole_process_group_and_reraises(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Ctrl-C must stop the command's whole group before propagating.
+
+    The command runs in its own session, so the terminal's SIGINT does not
+    reach it.  If ``KeyboardInterrupt`` escaped without killing the group, a
+    mutating fixup could keep writing after khorek exits.
+    """
+    marker = tmp_path / "writer.log"
+    writer = _endless_writer(marker)
+    launcher = (
+        "import subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {writer!r}])\n"
+        "time.sleep(60)\n"
+    )
+    real_popen = subprocess.Popen
+    started: list[subprocess.Popen[Any]] = []
+    interrupted = False
+
+    class InterruptingPopen:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.process = real_popen(*args, **kwargs)
+            self.pid = self.process.pid
+            started.append(self.process)
+
+        def communicate(self, timeout: float | None = None) -> tuple[Any, Any]:
+            nonlocal interrupted
+            if not interrupted:
+                interrupted = True
+                deadline = time.monotonic() + 5
+                while not marker.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert marker.exists()
+                raise KeyboardInterrupt
+            return self.process.communicate(timeout=timeout)
+
+        def kill(self) -> None:
+            self.process.kill()
+
+    monkeypatch.setattr(subprocess, "Popen", InterruptingPopen)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            run_commands(tmp_path, [command(python(launcher), timeout=30)])
+
+        size_at_return = marker.stat().st_size
+        time.sleep(0.5)
+        assert marker.stat().st_size == size_at_return
+    finally:
+        # Never leak the writer if the assertion or the interrupt path fails.
+        for process in started:
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                process.wait()
 
 
 def test_unstartable_command_is_reported_cleanly(tmp_path: Path) -> None:
@@ -182,22 +311,36 @@ def test_failure_output_is_redacted_before_the_tail(tmp_path: Path) -> None:
 def test_timeout_output_is_redacted_before_the_tail(tmp_path: Path, monkeypatch) -> None:
     """A command that echoes the key and times out must not leak it either.
 
-    The subprocess is stubbed: a real 50 ms run is flaky on a loaded runner
-    (the child may not start and flush its output before the deadline).  The
-    real-subprocess timeout path stays covered by
-    ``test_timeout_is_a_failure_without_an_exit_code``.
+    The subprocess is stubbed: a real short-timeout run is flaky on a loaded
+    runner (the child may not start and flush its output before the
+    deadline).  The real-subprocess timeout path stays covered by
+    ``test_timeout_is_a_failure_without_an_exit_code`` and
+    ``test_timeout_kills_the_whole_process_group``.
     """
     monkeypatch.setenv("KHOREK_TEST_VERIFY_KEY", "sk-secret")
 
-    def stub_run(*_args: object, **_kwargs: object) -> None:
-        raise subprocess.TimeoutExpired(
-            cmd="stubbed-command",
-            timeout=0.05,
-            output=b"echo: sk-secret\n",
-            stderr=None,
-        )
+    class StubPopen:
+        """A process that only ever times out, echoing the key first."""
 
-    monkeypatch.setattr(subprocess, "run", stub_run)
+        # Beyond any real pid on a supported platform, so the post-timeout
+        # process-group kill finds nothing to signal.
+        pid = 2**31 - 1
+
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def communicate(self, timeout: float | None = None) -> tuple[None, None]:
+            raise subprocess.TimeoutExpired(
+                cmd="stubbed-command",
+                timeout=0.05 if timeout is None else timeout,
+                output=b"echo: sk-secret\n",
+                stderr=None,
+            )
+
+        def kill(self) -> None:
+            pass
+
+    monkeypatch.setattr(subprocess, "Popen", StubPopen)
     result = run_commands(
         tmp_path,
         [command(python("import time; time.sleep(5)"), timeout=0.05)],
@@ -211,6 +354,54 @@ def test_timeout_output_is_redacted_before_the_tail(tmp_path: Path, monkeypatch)
     assert failure.timed_out is True
     assert "[REDACTED]" in failure.output_tail
     assert "sk-secret" not in failure.output_tail
+
+
+def test_undecodable_output_with_a_nonzero_exit_is_a_normal_failure(tmp_path: Path) -> None:
+    """Invalid bytes must not escape as ``UnicodeDecodeError`` on the failure path.
+
+    A command that emits undecodable output and exits nonzero has to produce
+    the regular command failure (exit code plus output tail), so the workflow
+    records the failed attempt and rolls it back instead of crashing with the
+    command's mutations left on disk.  The runner decodes with replacement, so
+    the invalid byte becomes a replacement character in the tail.
+    """
+    payload = b"bad: \xff\n"
+    code = (
+        f"import sys; sys.stdout.buffer.write({payload!r}); sys.stdout.buffer.flush(); sys.exit(3)"
+    )
+    result = run_commands(tmp_path, [command(python(code))])
+
+    assert result.passed is False
+    failure = result.failure
+    assert failure is not None
+    assert failure.exit_code == 3
+    assert failure.timed_out is False
+    assert "bad:" in failure.output_tail
+
+
+def test_timeout_with_undecodable_output_still_returns_the_timeout_failure(
+    tmp_path: Path,
+) -> None:
+    """Invalid bytes during a timed-out run must not escape the cleanup drain.
+
+    The command writes undecodable output, then hangs; the timeout kills its
+    process group and drains the pipes.  Decoding uses replacement, so the
+    run returns the timeout failure instead of raising ``UnicodeDecodeError``
+    from the cleanup.
+    """
+    payload = b"bad: \xff\n"
+    code = (
+        f"import sys, time; sys.stdout.buffer.write({payload!r}); "
+        "sys.stdout.buffer.flush(); time.sleep(30)"
+    )
+    result = run_commands(tmp_path, [command(python(code), timeout=0.5)])
+
+    assert result.passed is False
+    failure = result.failure
+    assert failure is not None
+    assert failure.timed_out is True
+    assert failure.exit_code is None
+    assert "timed out" in failure.output_tail
 
 
 def test_json_escaped_key_is_redacted_from_failure_output(tmp_path: Path) -> None:

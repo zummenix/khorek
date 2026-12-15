@@ -155,6 +155,42 @@ def test_verify_commands_load(project) -> None:
     assert config.verify[1].timeout == 120.0
 
 
+def test_empty_fixup_list_allowed(project) -> None:
+    assert load_config(project.root).fixup == []
+
+
+def test_fixup_commands_load(project) -> None:
+    write_config(
+        project.root,
+        fixup=[
+            {"cmd": "uv run ruff format ."},
+            {"cmd": "uv run ruff check . --fix", "timeout": 5, "keep_api_key_env": True},
+        ],
+    )
+    config = load_config(project.root)
+    assert [command.cmd for command in config.fixup] == [
+        "uv run ruff format .",
+        "uv run ruff check . --fix",
+    ]
+    # The timeout defaults to the verify timeout; keep_api_key_env defaults off.
+    assert config.fixup[0].timeout == 120.0
+    assert config.fixup[0].keep_api_key_env is False
+    assert config.fixup[1].timeout == 5
+    assert config.fixup[1].keep_api_key_env is True
+
+
+def test_fixup_command_requires_non_empty_cmd(project) -> None:
+    write_config(project.root, fixup=[{"cmd": ""}])
+    with pytest.raises(ConfigError, match="cmd"):
+        load_config(project.root)
+
+
+def test_fixup_command_rejects_unknown_keys(project) -> None:
+    write_config(project.root, fixup=[{"cmd": "true", "bogus": 1}])
+    with pytest.raises(ConfigError, match="bogus"):
+        load_config(project.root)
+
+
 def test_missing_llm_section_rejected(tmp_path: Path) -> None:
     (tmp_path / "khorek.toml").write_text("[[aspects]]\nid = 'a'\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="llm"):

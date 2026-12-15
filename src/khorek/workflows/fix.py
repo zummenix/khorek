@@ -1,20 +1,26 @@
-"""Fix workflow: dequeue open issues, fix, verify, review, and roll back on failure.
+"""Fix workflow: dequeue open issues, fix, fixup, verify, review, and roll back on failure.
 
 Implemented as a LangGraph ``StateGraph`` with plain function nodes and
-conditional edges (``select -> fix -> verify -> review -> success|fail ->
-select``).  No checkpointer: the SQLite database is the source of truth.
+conditional edges (``select -> fix -> fixup -> verify -> review -> success|fail
+-> select``; ``fixup`` is skipped when no ``[[fixup]]`` commands are
+configured).  No checkpointer: the SQLite database is the source of truth.
 
 Queues and round semantics are fixed as follows:
 
 * the queue is ordered by ``retry_count ASC, severity DESC, created_at ASC``
   and computed once per run;
 * a ``fixed: false`` report or a Fixer agent error ends the issue's attempts
-  immediately; a *verification* failure consumes one of the remaining rounds and
-  feeds the raw failing-command output into the next round, and a *review*
-  rejection (the model gate that runs only after the checks pass) consumes one
-  round and one hand-off and feeds the Reviewer's reason into the next round;
+  immediately; a *fixup* failure (a configured ``[[fixup]]`` command failing
+  after the fixer reported a fix) consumes one of the remaining rounds and
+  feeds the raw failing-command output into the next round, a *verification*
+  failure consumes one of the remaining rounds and feeds the raw
+  failing-command output into the next round, and a *review* rejection (the
+  model gate that runs only after the checks pass) consumes one round and one
+  hand-off and feeds the Reviewer's reason into the next round;
 * a ``fixed: true`` report that leaves every snapshotted file byte-identical is
-  treated as a failed fix;
+  treated as a failed fix — and so is a fix whose ``[[fixup]]`` commands undo
+  every change, or whose fixup or verification commands delete a captured
+  file, leaving nothing to verify or review;
 * success deletes the issue, advances the stored hash of sibling open issues on
   the same path (so a second issue in the file is fixable), and marks the pair
   clean only when no open issue remains for (aspect, path);
@@ -62,6 +68,7 @@ class FixState:
     rounds: int = 0
     previous_failure: str | None = None
     previous_source: str | None = None
+    fixup_passed: bool | None = None
     verified: bool = False
     fix_fixed: bool = False
     fix_summary: str = ""
@@ -151,15 +158,17 @@ def trim_error(text: str, limit: int = MAX_LAST_ERROR_CHARS) -> str:
     return "..." + stripped[-limit:]
 
 
-def format_failure_feedback(failures: Sequence[Failure]) -> str:
+def format_failure_feedback(failures: Sequence[Failure], *, source: str = "verification") -> str:
     """Harness-templated failure feedback for the fixer's next round.
 
     The failure explanation is never model-written: a header names the failed
     command and its status, then the raw (redacted, capped) output tail
-    follows verbatim.  Returned untrimmed; callers bound it as needed.
+    follows verbatim.  *source* names the kind of command that failed
+    (``"verification"`` or ``"fixup"``) so the fixer can tell them apart.
+    Returned untrimmed; callers bound it as needed.
     """
     if not failures:
-        return "verification failed"
+        return f"{source} failed"
     first = failures[0]
     if first.timed_out:
         status = "timed out"
@@ -167,7 +176,7 @@ def format_failure_feedback(failures: Sequence[Failure]) -> str:
         status = "could not be started"
     else:
         status = f"exited with code {first.exit_code}"
-    detail = f"verification command failed: {first.cmd} ({status})"
+    detail = f"{source} command failed: {first.cmd} ({status})"
     if first.output_tail:
         detail = f"{detail}\n{first.output_tail}"
     return detail
@@ -210,7 +219,9 @@ class _FixWorkflow:
             defaults=app.config.defaults,
         )
         self._revalidator = Revalidator(app, {aspect.id: aspect for aspect in app.config.aspects})
-        self.recursion_limit = 100 + len(self.queue) * (3 * self.max_attempts + 6)
+        # The fixup node adds one more step per round when [[fixup]] commands
+        # are configured; the multiplier covers the widest graph.
+        self.recursion_limit = 100 + len(self.queue) * (4 * self.max_attempts + 6)
 
     # -- helpers -------------------------------------------------------
 
@@ -247,6 +258,7 @@ class _FixWorkflow:
             "rounds": 0,
             "previous_failure": None,
             "previous_source": None,
+            "fixup_passed": None,
             "verified": False,
             "fix_fixed": False,
             "fix_summary": "",
@@ -406,9 +418,82 @@ class _FixWorkflow:
             "content": content,
         }
 
+    def _fixup(self, state: FixState) -> dict[str, Any]:
+        """Run the configured ``[[fixup]]`` commands after a reported fix.
+
+        Deterministic and mutating (formatters, lint autofixers, ...): they run
+        through the same runner as verification and stop at the first failure.
+        The snapshot baseline is untouched, so a failed fixup still lets the
+        final restore revert every mutation the commands made.
+
+        When the commands pass but undo every edit the fixer made, the attempt
+        fails like the pre-fixup no-change guard: verification would see the
+        original bytes, and a reviewer approval (or a fail-open reviewer error)
+        would delete an issue the file never actually changed.
+
+        A command that deletes a captured file fails the attempt the same way:
+        the reviewer diff is built from every changed captured file, and an
+        unreadable one would crash the review node outside the restore path.
+        """
+        issue = state.current
+        snapshotter = state.snapshotter
+        assert issue is not None and snapshotter is not None
+        try:
+            api_key = resolve_api_key(self.app.config.llm)
+        except ConfigError:
+            # Same guard as the verify path: only reachable when the variable
+            # disappears or is emptied mid-run.
+            api_key = None
+        result = run_commands(
+            self.app.project_root,
+            self.app.config.fixup,
+            api_key_env=self.app.config.llm.api_key_env,
+            api_key=api_key,
+        )
+        if result.passed:
+            if not snapshotter.has_changes():
+                # The fixup commands undid every change the fixer made.  Force
+                # the exhaustion route (like the unreadable-fixed-file case in
+                # ``_verify``): restore, keep the issue open, record the error.
+                return {
+                    "fixup_passed": False,
+                    "fix_error": "fixup commands removed every change the fixer made",
+                    "rounds": self.max_attempts,
+                }
+            broken = _unreadable_changes(snapshotter)
+            if broken:
+                # A fixup command deleted (or made unreadable) a file the
+                # snapshot captured: the reviewer diff could not be built, and
+                # the crash would bypass the fail node's restore.  Force the
+                # exhaustion route, same as the no-change guard above.
+                return {
+                    "fixup_passed": False,
+                    "fix_error": f"fixup commands removed a captured file: {', '.join(broken)}",
+                    "rounds": self.max_attempts,
+                }
+            return {"fixup_passed": True}
+
+        # No LLM call in the fixup path: the raw failing-command output is the
+        # feedback, bounded and labeled like a verification failure.
+        failures = result.failures
+        feedback = format_failure_feedback(failures, source="fixup")
+        rounds = state.rounds + 1
+        status = "timeout" if failures and failures[0].timed_out else "failed"
+        self.app.reporter.message(
+            f"{self._label(issue)}: fixup {status} (round {rounds}/{self.max_attempts})"
+        )
+        return {
+            "fixup_passed": False,
+            "rounds": rounds,
+            "previous_failure": feedback,
+            "previous_source": "fixup",
+            "last_error": trim_error(feedback),
+        }
+
     def _verify(self, state: FixState) -> dict[str, Any]:
         issue = state.current
-        assert issue is not None
+        snapshotter = state.snapshotter
+        assert issue is not None and snapshotter is not None
         try:
             api_key = resolve_api_key(self.app.config.llm)
         except ConfigError:
@@ -431,6 +516,16 @@ class _FixWorkflow:
                 return {
                     "verified": False,
                     "last_error": f"cannot read fixed file {issue.path}: {exc}",
+                    "rounds": self.max_attempts,
+                }
+            broken = _unreadable_changes(snapshotter)
+            if broken:
+                # A verification command deleted (or made unreadable) a file
+                # the snapshot captured: the reviewer diff could not be built.
+                # Same exhaustion route as the unreadable-fixed-file case.
+                return {
+                    "verified": False,
+                    "last_error": f"verification removed a captured file: {', '.join(broken)}",
                     "rounds": self.max_attempts,
                 }
             return {
@@ -617,7 +712,19 @@ class _FixWorkflow:
         return "select"
 
     def _route_fix(self, state: FixState) -> str:
-        return "verify" if state.fix_fixed else "fail"
+        if not state.fix_fixed:
+            return "fail"
+        # No [[fixup]] commands configured -> no fixup step.
+        if not self.app.config.fixup:
+            return "verify"
+        return "fixup"
+
+    def _route_fixup(self, state: FixState) -> str:
+        if state.fixup_passed:
+            return "verify"
+        if state.rounds >= self.max_attempts:
+            return "fail"
+        return "fix"
 
     def _route_verify(self, state: FixState) -> str:
         if state.verified:
@@ -640,6 +747,7 @@ class _FixWorkflow:
         graph.add_node("prepare", self._prepare)
         graph.add_node("select", self._select)
         graph.add_node("fix", self._fix)
+        graph.add_node("fixup", self._fixup)
         graph.add_node("verify", self._verify)
         graph.add_node("review", self._review)
         graph.add_node("success", self._success)
@@ -654,7 +762,12 @@ class _FixWorkflow:
         graph.add_conditional_edges(
             "fix",
             self._route_fix,
-            {"verify": "verify", "fail": "fail"},
+            {"fixup": "fixup", "verify": "verify", "fail": "fail"},
+        )
+        graph.add_conditional_edges(
+            "fixup",
+            self._route_fixup,
+            {"verify": "verify", "fix": "fix", "fail": "fail"},
         )
         graph.add_conditional_edges(
             "verify",
@@ -673,6 +786,29 @@ class _FixWorkflow:
 
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
 _UNKNOWN_SEVERITY_RANK = len(_SEVERITY_RANK)
+
+
+def _unreadable_changes(snapshotter: Snapshotter) -> list[str]:
+    """Return the project-relative paths of changed captured files that
+    cannot be read.
+
+    A fixup or verification command can delete (or make unreadable) a file
+    the snapshot captured before the fixer ran.  ``format_changes`` reads
+    every changed captured file to build the reviewer diff, so an unreadable
+    one would raise ``OSError`` inside the ``review`` node — bypassing the
+    ``fail`` node's restore and leaving the edits and the deletion on disk.
+    Callers check before accepting a fixup or a verification and fail the
+    attempt through the normal route instead.  A file the fixer *created*
+    that a command then deletes is not reported: it matches its captured
+    original (absence) and is not part of the diff.
+    """
+    broken: list[str] = []
+    for change in snapshotter.changes():
+        try:
+            read_text_file(change.path)
+        except OSError:
+            broken.append(change.path.relative_to(snapshotter.project_root).as_posix())
+    return broken
 
 
 __all__ = [

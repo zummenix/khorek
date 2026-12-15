@@ -1671,6 +1671,312 @@ def test_auth_abort_during_review_restores_partial_fix(tmp_path: Path, capsys, m
     assert "sk-secret" not in captured.err
 
 
+# -- fixup: deterministic post-fix commands, before verification -------------
+#
+# After the fixer reports fixed=true with file changes, the configured [[fixup]]
+# commands run (formatters, lint autofixers, ...).  A passing run continues to
+# verification; a failing one feeds the raw failing-command output back to the
+# fixer under the "fixup" source label, consuming a shared max_attempts round.
+
+
+def test_fixup_commands_run_between_fix_and_verify(tmp_path: Path, capsys) -> None:
+    marker = tmp_path / "fixup-ran"
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "value = 1\n"},
+        verify=TRUE_VERIFY,
+        fixup=[
+            python_command(f"from pathlib import Path; Path({str(marker)!r}).write_text('ran')")
+        ],
+    )
+    seed_state(project, outcome="issues")
+    seed_issue(project)
+    fake = FakeModel([edit("value = 1", "value = 2"), fix_report("fixed"), review(True, "good")])
+
+    assert run_cli(fake, *fix_args(project)) == 0
+
+    assert marker.exists()
+    assert project.read("src/a.py") == "value = 2\n"
+    assert issues(project) == []
+    output = capsys.readouterr().out
+    assert "fix #1 comments src/a.py: fixed" in output
+    assert "1 attempted, 1 fixed" in output
+
+
+def test_fixup_failure_feeds_feedback_into_next_round(tmp_path: Path, capsys) -> None:
+    """A failing fixup command hands its raw output back under the fixup label."""
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "value = 1\n"},
+        verify=TRUE_VERIFY,
+        # The fixup passes only once the file holds value = 3.
+        fixup=expect_verify_code(
+            "import sys; sys.stderr.write('the formatter output'); "
+            "raise SystemExit(0 if 'value = 3' in open('src/a.py').read() else 1)"
+        ),
+    )
+    seed_state(project, outcome="issues")
+    seed_issue(project, description="value must be 3", line_start=1, line_end=1)
+    fake = FakeModel(
+        [
+            edit("value = 1", "value = 2"),
+            fix_report("changed to 2"),
+            edit("value = 2", "value = 3"),
+            fix_report("changed to 3"),
+            review(True, "good"),
+        ]
+    )
+
+    assert run_cli(fake, *fix_args(project)) == 0
+
+    assert project.read("src/a.py") == "value = 3\n"
+    assert issues(project) == []
+    # The fixer's round-two prompt carries the fixup-labeled, harness-templated
+    # feedback: the failed command, its status, and the raw output tail.
+    round_two_prompt = fake.chat_requests[2]["messages"][1]["content"]
+    assert "Previous fixup command failure" in round_two_prompt
+    assert "fixup command failed:" in round_two_prompt
+    assert "(exited with code 1)" in round_two_prompt
+    assert "the formatter output" in round_two_prompt
+    output = capsys.readouterr().out
+    assert "fixup failed (round 1/3)" in output
+    assert "1 attempted, 1 fixed" in output
+
+
+def test_fixup_exhaustion_restores_file_and_keeps_issue_open(tmp_path: Path, capsys) -> None:
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "value = 1\n"},
+        verify=TRUE_VERIFY,
+        fixup=[{"cmd": "false", "timeout": 10}],
+        agents={"fixer": {"max_attempts": 1}},
+    )
+    seed_state(project, outcome="issues")
+    issue_id = seed_issue(project)
+    fake = FakeModel([edit("value = 1", "value = 2"), fix_report("attempt one")])
+
+    assert run_cli(fake, *fix_args(project)) == 1
+
+    # The snapshot baseline survives the fixup mutations: the final restore
+    # reverts the fixer's edit, the issue stays open, retry_count bumps.
+    assert project.read("src/a.py") == "value = 1\n"
+    stored = issues(project)
+    assert len(stored) == 1
+    assert stored[0].id == issue_id
+    assert stored[0].retry_count == 1
+    assert stored[0].last_error is not None
+    assert "fixup command failed: false (exited with code 1)" in stored[0].last_error
+    output = capsys.readouterr().out
+    assert "fixup failed (round 1/1)" in output
+    assert "1 attempted, 0 fixed, 0 revalidated, 0 resolved, 1 failed" in output
+
+
+def test_fixup_mutations_are_reverted_on_failure(tmp_path: Path, capsys) -> None:
+    """A fixup command that mutates the file before failing is reverted."""
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "value = 1\n"},
+        verify=TRUE_VERIFY,
+        fixup=[
+            # Rewrites the file, then fails.
+            python_command(
+                "from pathlib import Path; p = Path('src/a.py'); "
+                "p.write_text(p.read_text() + 'formatted = True\\n'); "
+                "raise SystemExit(1)"
+            )
+        ],
+        agents={"fixer": {"max_attempts": 1}},
+    )
+    seed_state(project, outcome="issues")
+    seed_issue(project)
+    fake = FakeModel([edit("value = 1", "value = 2"), fix_report("attempt one")])
+
+    assert run_cli(fake, *fix_args(project)) == 1
+
+    # The snapshot baseline was taken before the fixer ran, so the restore
+    # reverts both the fixer's edit and the fixup command's mutation.
+    assert project.read("src/a.py") == "value = 1\n"
+    assert "fixup failed (round 1/1)" in capsys.readouterr().out
+
+
+def test_fixup_undoing_every_change_fails_the_attempt(tmp_path: Path, capsys) -> None:
+    """A fixup that undoes every fixer edit fails the attempt, not success.
+
+    Verification would see the original bytes, and a reviewer approval (or a
+    fail-open reviewer error) would delete an issue the file never changed.
+    """
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "value = 1\n"},
+        verify=TRUE_VERIFY,
+        # The fixup commands succeed but rewrite the file back to the original.
+        fixup=[
+            python_command("from pathlib import Path; Path('src/a.py').write_text('value = 1\\n')")
+        ],
+    )
+    seed_state(project, outcome="issues")
+    issue_id = seed_issue(project)
+    fake = FakeModel([edit("value = 1", "value = 2"), fix_report("fixed")])
+
+    assert run_cli(fake, *fix_args(project)) == 1
+
+    # The attempt fails like any other failed fix: the issue stays open,
+    # retry_count bumps, and the reviewer is never consulted.
+    assert project.read("src/a.py") == "value = 1\n"
+    stored = issues(project)
+    assert len(stored) == 1
+    assert stored[0].id == issue_id
+    assert stored[0].retry_count == 1
+    assert stored[0].last_error is not None
+    assert "fixup commands removed every change" in stored[0].last_error
+    assert fake.chat_calls == 2  # the fixer's round only; no review call
+    output = capsys.readouterr().out
+    assert "failed: fixup commands removed every change the fixer made" in output
+    assert "1 attempted, 0 fixed, 0 revalidated, 0 resolved, 1 failed" in output
+
+
+def test_fixup_deleting_a_captured_file_fails_the_attempt(tmp_path: Path, capsys) -> None:
+    """A fixup that deletes a snapshotted file fails the attempt, not a crash.
+
+    The reviewer diff is built from every changed captured file; a deleted
+    one would raise ``FileNotFoundError`` inside the review node, bypassing
+    the fail node's restore and leaving the edits and the deletion on disk.
+    """
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "value = 1\n", "src/b.py": "other = 1\n"},
+        verify=TRUE_VERIFY,
+        fixup=[python_command("from pathlib import Path; Path('src/b.py').unlink()")],
+    )
+    seed_state(project, outcome="issues")
+    seed_issue(project)
+    fake = FakeModel(
+        [
+            edit("value = 1", "value = 2"),
+            edit("other = 1", "other = 2", path="src/b.py"),
+            fix_report("fixed both files"),
+        ]
+    )
+
+    assert run_cli(fake, *fix_args(project)) == 1
+
+    # Both the fixer's edits are reverted and the deleted file is back.
+    assert project.read("src/a.py") == "value = 1\n"
+    assert project.read("src/b.py") == "other = 1\n"
+    stored = issues(project)
+    assert len(stored) == 1
+    assert stored[0].retry_count == 1
+    assert stored[0].last_error is not None
+    assert "removed a captured file: src/b.py" in stored[0].last_error
+    # The reviewer was never consulted: the fixup guard failed the attempt.
+    assert fake.chat_calls == 3
+
+
+def test_fixup_deleting_the_issue_file_fails_the_attempt(tmp_path: Path) -> None:
+    """The same guard covers the issue's own file, not just secondaries."""
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "value = 1\n"},
+        verify=TRUE_VERIFY,
+        fixup=[python_command("from pathlib import Path; Path('src/a.py').unlink()")],
+    )
+    seed_state(project, outcome="issues")
+    seed_issue(project)
+    fake = FakeModel([edit("value = 1", "value = 2"), fix_report("fixed")])
+
+    assert run_cli(fake, *fix_args(project)) == 1
+
+    assert project.read("src/a.py") == "value = 1\n"
+    stored = issues(project)
+    assert len(stored) == 1
+    assert stored[0].retry_count == 1
+    assert "removed a captured file: src/a.py" in (stored[0].last_error or "")
+    assert fake.chat_calls == 2  # the fixer's round only; no review call
+
+
+def test_verify_deleting_a_captured_file_fails_the_attempt(tmp_path: Path) -> None:
+    """A verification command that deletes a captured file fails the attempt.
+
+    The same diff-building crash is reachable through ``[[verify]]`` commands,
+    so the guard runs after verification too.
+    """
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "value = 1\n", "src/b.py": "other = 1\n"},
+        verify=[python_command("from pathlib import Path; Path('src/b.py').unlink()")],
+    )
+    seed_state(project, outcome="issues")
+    seed_issue(project)
+    fake = FakeModel(
+        [
+            edit("value = 1", "value = 2"),
+            edit("other = 1", "other = 2", path="src/b.py"),
+            fix_report("fixed both files"),
+        ]
+    )
+
+    assert run_cli(fake, *fix_args(project)) == 1
+
+    assert project.read("src/a.py") == "value = 1\n"
+    assert project.read("src/b.py") == "other = 1\n"
+    stored = issues(project)
+    assert len(stored) == 1
+    assert stored[0].retry_count == 1
+    assert "removed a captured file: src/b.py" in (stored[0].last_error or "")
+    assert fake.chat_calls == 3  # no review call
+
+
+def test_fixup_deleting_a_fixer_created_file_is_not_a_failure(tmp_path: Path) -> None:
+    """A created-then-deleted file matches its captured original: no failure.
+
+    The snapshot of a file the fixer created records its absence; the fixup
+    deleting it returns the path to that original state, so there is nothing
+    to restore and nothing unreadable to build a diff from.
+    """
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "value = 1\n"},
+        verify=TRUE_VERIFY,
+        fixup=[python_command("from pathlib import Path; Path('src/extra.py').unlink()")],
+    )
+    seed_state(project, outcome="issues")
+    seed_issue(project)
+    fake = FakeModel(
+        [
+            edit("value = 1", "value = 2"),
+            write("src/extra.py", "created = True\n"),
+            fix_report("fixed"),
+            review(True, "good"),
+        ]
+    )
+
+    assert run_cli(fake, *fix_args(project)) == 0
+
+    assert project.read("src/a.py") == "value = 2\n"
+    assert not project.exists("src/extra.py")
+    assert issues(project) == []
+
+
+def test_without_fixup_commands_the_fixup_step_is_skipped(tmp_path: Path, capsys) -> None:
+    """Absent/empty [[fixup]] means no fixup step at all."""
+    project = make_project(
+        tmp_path / "project",
+        files={"src/a.py": "value = 1\n"},
+        verify=TRUE_VERIFY,
+    )
+    seed_state(project, outcome="issues")
+    seed_issue(project)
+    fake = FakeModel([edit("value = 1", "value = 2"), fix_report("fixed"), review(True, "good")])
+
+    assert run_cli(fake, *fix_args(project)) == 0
+
+    assert project.read("src/a.py") == "value = 2\n"
+    assert issues(project) == []
+    output = capsys.readouterr().out
+    assert "fixup" not in output
+    assert "1 attempted, 1 fixed" in output
+
+
 # -- format_failure_feedback: the harness-templated failure feedback ---------
 
 
@@ -1703,3 +2009,14 @@ def test_format_failure_feedback_reports_a_start_failure() -> None:
 
 def test_format_failure_feedback_guards_against_empty_failures() -> None:
     assert fix_workflow.format_failure_feedback([]) == "verification failed"
+
+
+def test_format_failure_feedback_names_the_fixup_source() -> None:
+    failure = Failure(cmd="uv run ruff format .", exit_code=1, output_tail="would reformat")
+    assert fix_workflow.format_failure_feedback([failure], source="fixup") == (
+        "fixup command failed: uv run ruff format . (exited with code 1)\nwould reformat"
+    )
+
+
+def test_format_failure_feedback_guards_against_empty_fixup_failures() -> None:
+    assert fix_workflow.format_failure_feedback([], source="fixup") == "fixup failed"
