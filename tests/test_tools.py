@@ -341,6 +341,18 @@ def test_list_files_reports_truncated_when_files_exceed_cap(
     assert complete["truncated"] is False
 
 
+def test_list_files_and_grep_skip_fixed_tool_directories(tmp_path: Path) -> None:
+    root = _project(tmp_path)
+    (root / ".jj/repo").mkdir(parents=True)
+    (root / ".jj/repo/op_links").write_text("jjjunk\n", encoding="utf-8")
+
+    listed = _handler(list_files_tool(root, 16_000))({})
+    assert listed["files"] == ["src/a.py"]
+
+    found = _handler(grep_tool(root, 200_000, 16_000))({"pattern": "jjjunk"})
+    assert found["matches"] == []
+
+
 def test_mutating_tools_report_not_truncated(tmp_path: Path) -> None:
     root = _project(tmp_path)
     snapshotter = Snapshotter(root)

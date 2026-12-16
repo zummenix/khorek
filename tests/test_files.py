@@ -67,12 +67,20 @@ def test_root_gitignore_applies(tmp_path: Path) -> None:
 
 
 def test_fixed_tool_directories_skipped(tmp_path: Path) -> None:
-    for directory in (".git", ".venv", "node_modules", "target", ".uv-cache", ".uv-python"):
+    for directory in (".git", ".jj", ".venv", "node_modules", "target", ".uv-cache", ".uv-python"):
         _write(tmp_path, f"{directory}/x.py", "x")
     _write(tmp_path, "src/a.py", "a")
 
     result = enumerate_files(tmp_path, ["."], max_bytes=100)
     assert [path.as_posix() for path in result] == ["src/a.py"]
+
+
+def test_walk_files_skips_fixed_tool_directories(tmp_path: Path) -> None:
+    _write(tmp_path, ".jj/repo/op_links/x", "junk")
+    _write(tmp_path, ".venv/lib/x.py", "x")
+    _write(tmp_path, "src/a.py", "a")
+
+    assert [path.as_posix() for path in walk_files(tmp_path)] == ["src/a.py"]
 
 
 def test_binary_and_oversized_files_skipped(tmp_path: Path) -> None:

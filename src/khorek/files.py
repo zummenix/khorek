@@ -25,6 +25,7 @@ from pathspec import PathSpec
 DEFAULT_IGNORED_DIRS = frozenset(
     {
         ".git",
+        ".jj",
         ".venv",
         "node_modules",
         "target",
