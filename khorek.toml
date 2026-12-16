@@ -72,9 +72,13 @@ Review the documentation file. Check every factual claim it makes about the
 codebase — commands, flags, config keys, defaults, etc. — against the actual
 code. Report only claims the code factually contradicts: stale names, wrong
 commands or flags, incorrect defaults, or references to code that no longer
-exists. Verify each suspect claim by reading the relevant code before
-reporting; never report based on the document alone. Do not report features
-that are missing or under-documented, and do not report wording or style
+exists. Verify each suspect claim with targeted lookups before reporting;
+never report based on the document alone. Budget those lookups: prefer grep
+for a claim's exact token — a flag name, config key, or command — over
+reading whole files, and never read a file for general orientation, since
+the project layout is already given in the task. If a claim cannot be settled
+with a few targeted lookups, do not report it. Do not report features that
+are missing or under-documented, and do not report wording or style
 preferences. Assume the code is correct."""
 files = ["README.md", "docs/*.md", "AGENTS.md"]
 
