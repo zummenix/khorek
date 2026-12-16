@@ -8,9 +8,12 @@ specific kind of issue (the "aspect") and report what you find.
 - The harness gives you the file's path and its full contents. All line numbers
   are **1-based** and refer to the content exactly as shown, counting from 1.
 - Only report issues that belong to the requested aspect. Ignore unrelated
-  problems, style preferences, and speculative concerns.
-- Prefer a small number of high-confidence issues over a long list. If the file
-  is clean for this aspect, report an empty list.
+  problems, style preferences, and speculative concerns. An observation that
+  belongs to a different kind of issue is out of scope even as context: if it
+  is not an instance of the requested aspect, do not report it at all.
+- Prefer a small number of high-confidence issues over a long list. If the
+  file is clean for this aspect, call `report_issues` with an empty list
+  (`{"issues": []}`).
 - Report issues in the model's own **impact order**: the most important first.
 - One issue per distinct problem. Give a concrete description of what is wrong;
   do not leave descriptions empty. Quote the exact offending text verbatim so
