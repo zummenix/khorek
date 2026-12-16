@@ -70,6 +70,19 @@ def test_report_issues_parameters_are_ref_free() -> None:
     _assert_tool_parameters_are_flat(report_issues_tool())
 
 
+def test_report_issues_schema_requires_all_fields() -> None:
+    schema = report_issues_tool().parameters
+    assert schema["required"] == ["issues"]
+    item_schema = schema["properties"]["issues"]["items"]
+    assert set(item_schema["required"]) == {
+        "description",
+        "line_start",
+        "line_end",
+        "severity",
+    }
+    assert item_schema["properties"]["severity"]["enum"] == ["low", "medium", "high"]
+
+
 def test_report_revalidation_parameters_are_ref_free() -> None:
     _assert_tool_parameters_are_flat(report_revalidation_tool())
 

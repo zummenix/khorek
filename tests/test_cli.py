@@ -610,26 +610,16 @@ def test_issues_delete_clears_state(project, capsys) -> None:
         assert db.get_state("comments", "src/a.py") is None
 
 
-def test_issues_dismiss_held_lock_exit_2(project, capsys) -> None:
+@pytest.mark.parametrize("subcommand", ["dismiss", "delete"])
+def test_issues_held_lock_exit_2(project, capsys, subcommand: str) -> None:
     issue_id = seed_issue(project, path="src/a.py")
     seed_state(project, path="src/a.py", outcome="issues")
     before = project.db_path.read_bytes()
     with held_lock(lock_path_for(project.db_path)):
         fake = FakeModel([])
-        assert run_cli(fake, *issues_args(project, "dismiss", str(issue_id))) == 2
+        assert run_cli(fake, *issues_args(project, subcommand, str(issue_id))) == 2
         assert "locked by process 999999" in capsys.readouterr().err
     assert project.db_path.read_bytes() == before  # untouched
-
-
-def test_issues_delete_held_lock_exit_2(project, capsys) -> None:
-    issue_id = seed_issue(project, path="src/a.py")
-    seed_state(project, path="src/a.py", outcome="issues")
-    before = project.db_path.read_bytes()
-    with held_lock(lock_path_for(project.db_path)):
-        fake = FakeModel([])
-        assert run_cli(fake, *issues_args(project, "delete", str(issue_id))) == 2
-        assert "locked by process 999999" in capsys.readouterr().err
-    assert project.db_path.read_bytes() == before
 
 
 def test_issues_commands_without_config(tmp_path: Path, capsys) -> None:

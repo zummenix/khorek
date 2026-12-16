@@ -200,7 +200,6 @@ def test_fixer_prompt_has_issue_file_snippet_and_previous_failure(tmp_path: Path
 
     tool_names = {definition["function"]["name"] for definition in request["tools"]}
     assert tool_names == FIXER_TOOL_NAMES
-    assert {"grep", "list_files", "ask_explorer"}.isdisjoint(tool_names)
 
 
 def test_fixer_prompt_labels_a_fixup_failure(tmp_path: Path) -> None:

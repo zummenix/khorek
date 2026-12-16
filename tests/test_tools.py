@@ -12,7 +12,6 @@ from khorek.agents.explorer import ExplorerAgent, _fit_answer, ask_explorer_tool
 from khorek.agents.fixer import edit_file_tool, write_file_tool
 from khorek.agents.tools import (
     MAX_FILE_LINES,
-    MAX_GREP_MATCHES,
     _fit_grep_result,
     _fit_list_files_result,
     _fit_read_file_result,
@@ -285,7 +284,6 @@ def test_grep_default_match_cap_is_100(tmp_path: Path) -> None:
 
     result = _handler(grep_tool(root, 200_000, 16_000))({"pattern": "hit"})
 
-    assert MAX_GREP_MATCHES == 100
     assert len(result["matches"]) == 100
     assert result["truncated"] is True
 

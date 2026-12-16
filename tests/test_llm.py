@@ -703,9 +703,10 @@ def test_no_authorization_header_without_key(monkeypatch) -> None:
     assert "authorization" not in fake.chat_headers[0]
 
 
-def test_preflight_401_is_fatal(monkeypatch) -> None:
+@pytest.mark.parametrize("status", [401, 403])
+def test_preflight_auth_failure_is_fatal(monkeypatch, status: int) -> None:
     monkeypatch.setenv("KHOREK_TEST_LLM_KEY", "sk-test-secret")
-    transport = httpx.MockTransport(lambda _request: httpx.Response(401))
+    transport = httpx.MockTransport(lambda _request: httpx.Response(status))
     client = LLMClient(
         LLMConfig(
             base_url="http://model.test/v1",
@@ -714,30 +715,17 @@ def test_preflight_401_is_fatal(monkeypatch) -> None:
         ),
         transport=transport,
     )
-    with pytest.raises(ModelUnavailable, match="401"):
+    with pytest.raises(ModelUnavailable, match=str(status)):
         client.preflight()
 
 
-def test_preflight_403_is_fatal(monkeypatch) -> None:
-    monkeypatch.setenv("KHOREK_TEST_LLM_KEY", "sk-test-secret")
-    transport = httpx.MockTransport(lambda _request: httpx.Response(403))
-    client = LLMClient(
-        LLMConfig(
-            base_url="http://model.test/v1",
-            model="fake-model",
-            api_key_env="KHOREK_TEST_LLM_KEY",
-        ),
-        transport=transport,
-    )
-    with pytest.raises(ModelUnavailable, match="403"):
-        client.preflight()
-
-
-def test_chat_401_aborts_with_auth_error(monkeypatch) -> None:
+@pytest.mark.parametrize("status", [401, 403])
+def test_chat_auth_failure_aborts_with_auth_error(monkeypatch, status: int) -> None:
     monkeypatch.setenv("KHOREK_TEST_LLM_KEY", "sk-test-secret")
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(401, json={"error": "bad key: sk-test-secret"})
+    def handler(_request: httpx.Request) -> httpx.Response:
+        # Both statuses may echo the key back in the body.
+        return httpx.Response(status, json={"error": "bad key: sk-test-secret"})
 
     client = LLMClient(
         LLMConfig(
@@ -753,26 +741,6 @@ def test_chat_401_aborts_with_auth_error(monkeypatch) -> None:
     assert exc_info.value.code == "auth"
     # The response body (which may echo the key) must never reach the error.
     assert "sk-test-secret" not in str(exc_info.value)
-
-
-def test_chat_403_aborts_with_auth_error(monkeypatch) -> None:
-    monkeypatch.setenv("KHOREK_TEST_LLM_KEY", "sk-test-secret")
-
-    def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(403, json={"error": "forbidden"})
-
-    client = LLMClient(
-        LLMConfig(
-            base_url="http://model.test/v1",
-            model="fake-model",
-            api_key_env="KHOREK_TEST_LLM_KEY",
-            call_timeout=5.0,
-        ),
-        transport=httpx.MockTransport(handler),
-    )
-    with pytest.raises(AgentError) as exc_info:
-        _run(client)
-    assert exc_info.value.code == "auth"
 
 
 def test_500_response_body_is_redacted_in_error_and_trace(tmp_path: Path, monkeypatch) -> None:

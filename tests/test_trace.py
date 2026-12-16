@@ -178,7 +178,8 @@ def test_trace_server_serves_ui_and_api(tmp_path: Path) -> None:
         assert payload["runs"][0]["id"] == run.id
         with urllib.request.urlopen(base + f"/api/runs/{run.id}/events", timeout=5) as response:
             events = json.loads(response.read())["events"]
-        assert events[0]["kind"] == "run_start" or events[0]["kind"] == "model_call"
+        # The recorder wrote exactly these events, in this order.
+        assert [event["kind"] for event in events] == ["model_call", "run_end"]
         with urllib.request.urlopen(
             base + f"/api/runs/{run.id}/events/{events[0]['seq']}", timeout=5
         ) as response:
