@@ -272,17 +272,63 @@ def test_malformed_arguments_get_one_repair() -> None:
     assert "invalid_arguments" in fake.tool_results()[0]
 
 
-def test_second_malformed_call_aborts() -> None:
+def test_malformed_error_repeated_after_feedback_aborts() -> None:
     fake = FakeModel(
         [
-            tool_message("echo", "{not json"),
-            tool_message("echo", "{still not json"),
+            tool_message("echo", {"text": 1}),
+            tool_message("echo", {"text": 2}),
         ]
     )
     with pytest.raises(AgentError) as exc_info:
         _run(_client(fake))
     assert exc_info.value.code == "schema"
+    assert "repeated malformed tool call" in str(exc_info.value)
     assert fake.chat_calls == 2
+
+
+def test_parallel_malformed_calls_all_get_feedback_and_recover() -> None:
+    parallel = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "echo", "arguments": "{not json"},
+            },
+            {
+                "id": "call_2",
+                "type": "function",
+                "function": {"name": "echo", "arguments": "{still not json"},
+            },
+        ],
+    }
+    fake = FakeModel([parallel, tool_message("report", {"value": "recovered"})])
+    result = _run(_client(fake))
+    assert isinstance(result.data, Report)
+    assert result.data.value == "recovered"
+    # Both siblings got repair feedback in the first turn, so the model sees
+    # what each malformed call did wrong before it retries.
+    feedback = fake.tool_results(1)
+    assert len(feedback) == 2
+    assert all("invalid_arguments" in content for content in feedback)
+
+
+def test_repair_cap_aborts_after_distinct_malformed_calls() -> None:
+    # Four distinct malformed calls: three get feedback, the fourth aborts.
+    fake = FakeModel(
+        [
+            tool_message("echo", "{not json"),  # not valid JSON
+            tool_message("echo", "[1, 2]"),  # valid JSON, not an object
+            tool_message("echo", {"text": 1}),  # handler rejects the shape
+            tool_message("bash", {"command": "ls"}),  # unknown tool
+        ]
+    )
+    with pytest.raises(AgentError) as exc_info:
+        _run(_client(fake))
+    assert exc_info.value.code == "schema"
+    assert "repair cap" in str(exc_info.value)
+    assert fake.chat_calls == 4
 
 
 def test_handler_validation_error_gets_one_repair() -> None:

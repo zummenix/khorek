@@ -6,7 +6,8 @@ repeat.  The loop enforces these safety rails:
 * forced tool calls (``tool_choice: "required"``) for structured agents;
 * per-call timeouts and a hard prompt-size budget;
 * repeat-call detection (twice in a row, or a third occurrence overall);
-* one repair attempt for malformed tool arguments;
+* repair feedback for every malformed tool call, aborting on a repeated
+  error or at the repair cap;
 * a nudge (then abort) when a tool-required agent replies with text;
 * tool handlers that return a dict and bound their own output.
 """
@@ -55,7 +56,7 @@ class ModelUnavailable(Exception):
 
 
 class ToolValidationError(ValueError):
-    """A tool call's arguments were invalid; the model gets one repair."""
+    """A tool call's arguments were invalid; the model gets repair feedback."""
 
 
 class AgentError(Exception):
@@ -73,7 +74,7 @@ class Tool:
 
     ``handler`` is ``None`` for a terminal tool, whose arguments are validated
     against ``terminal_schema`` in :meth:`LLMClient.run_agent`; a non-terminal
-    tool left without a handler triggers one repair request instead.
+    tool left without a handler triggers a repair request instead.
     ``writes_files`` marks a handler that writes into the project, so the
     loop can reject arguments carrying the API key before they land on disk.
     """
@@ -479,16 +480,14 @@ class LLMClient:
         try:
             arguments = _parse_arguments(call.arguments)
         except AgentError as exc:
-            state.repairs = self._repair(
-                messages, call, state.repairs, str(exc), available_tools, agent=agent
-            )
+            self._repair(messages, call, state, str(exc), available_tools, agent=agent)
             return None
 
         if tool is None:
-            state.repairs = self._repair(
+            self._repair(
                 messages,
                 call,
-                state.repairs,
+                state,
                 (
                     f"unknown tool: {call.name!r}; this harness has no shell and no "
                     f"other tools. Available tools: {', '.join(available_tools)}"
@@ -520,10 +519,10 @@ class LLMClient:
             try:
                 data = terminal_schema.model_validate(arguments)
             except ValidationError as exc:
-                state.repairs = self._repair(
+                self._repair(
                     messages,
                     call,
-                    state.repairs,
+                    state,
                     _format_validation(exc),
                     available_tools,
                     agent=agent,
@@ -539,10 +538,10 @@ class LLMClient:
             return _ToolOutcome(data=data)
 
         if tool.handler is None:
-            state.repairs = self._repair(
+            self._repair(
                 messages,
                 call,
-                state.repairs,
+                state,
                 f"tool {call.name} has no handler",
                 available_tools,
                 agent=agent,
@@ -561,9 +560,7 @@ class LLMClient:
             result = tool.handler(arguments)
         except ToolValidationError as exc:
             self._trace_tool_error(tracer, agent, state.requests, call, str(exc), tool_started)
-            state.repairs = self._repair(
-                messages, call, state.repairs, str(exc), available_tools, agent=agent
-            )
+            self._repair(messages, call, state, str(exc), available_tools, agent=agent)
             return None
         except AgentError:
             raise
@@ -622,18 +619,33 @@ class LLMClient:
         self,
         messages: list[dict[str, Any]],
         call: _ToolCall,
-        repairs_so_far: int,
+        state: _AgentState,
         error: str,
         available_tools: list[str],
         *,
         agent: str,
-    ) -> int:
-        repairs = repairs_so_far + 1
-        if repairs > 1:
+    ) -> None:
+        """Deliver repair feedback for one malformed call, or abort the agent.
+
+        Every malformed call gets a response — parallel siblings in one turn
+        included — so the model always sees what it did wrong.  The agent
+        aborts only when it repeats an error it has already been shown (same
+        tool and error in a later turn) or once the repair cap is reached.
+        """
+        key = (call.name, error)
+        shown_at = state.shown_errors.get(key)
+        if shown_at is not None and shown_at < state.requests:
             raise AgentError(
                 "schema",
-                f"second malformed tool call aborted the agent: {call.name}: {error}",
+                f"repeated malformed tool call aborted the agent: {call.name}: {error}",
             )
+        if state.repairs >= _MAX_REPAIRS:
+            raise AgentError(
+                "schema",
+                f"repair cap reached ({_MAX_REPAIRS} malformed tool calls): {call.name}: {error}",
+            )
+        state.repairs += 1
+        state.shown_errors[key] = state.requests
         content = json.dumps(
             {
                 "error": "invalid_arguments",
@@ -652,7 +664,6 @@ class LLMClient:
                 error=self._redact(error),
                 content=self._redact_string(content),
             )
-        return repairs
 
     def _request(
         self,
@@ -828,6 +839,10 @@ class _AgentState:
     last_signature: str | None = None
     signature_counts: dict[str, int] = field(default_factory=dict)
     consecutive_text: int = 0
+    # (tool, error) pairs already fed back, mapped to the request count when
+    # the feedback was delivered: a repeat in a later turn aborts, while a
+    # parallel sibling in the same turn still gets its feedback.
+    shown_errors: dict[tuple[str, str], int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -959,6 +974,10 @@ def _format_validation(exc: ValidationError) -> str:
 # What a trace records when a value was too deeply nested to redact: the
 # diagnostic is omitted, never written raw.
 _TOO_DEEP_NOTE = "[omitted: redaction depth exceeded]"
+
+# How many repair responses one agent may deliver: every malformed tool call
+# gets one, and the agent aborts once the cap is reached.
+_MAX_REPAIRS = 3
 
 
 __all__ = [
