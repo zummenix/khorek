@@ -719,19 +719,33 @@ class LLMClient:
             )
 
         url = f"{self._base_url}/chat/completions"
-        started = time.monotonic()
-        try:
-            response = self._client.post(
-                url, json=payload, headers=self._headers, timeout=self.config.call_timeout
-            )
-        except httpx.TimeoutException as exc:
-            message = f"model call timed out: {url}"
-            record_error("timeout", message, duration_ms=_elapsed_ms(started))
-            raise AgentError("timeout", self._redact(message)) from exc
-        except httpx.HTTPError as exc:
-            message = f"model call failed ({url}): {exc}"
-            record_error("http", message, duration_ms=_elapsed_ms(started))
-            raise AgentError("http", self._redact(message)) from exc
+        attempt = 0
+        while True:
+            started = time.monotonic()
+            try:
+                response = self._client.post(
+                    url,
+                    json=payload,
+                    headers=self._headers,
+                    timeout=self.config.call_timeout,
+                )
+            except httpx.TimeoutException as exc:
+                message = f"model call timed out: {url}"
+                record_error("timeout", message, duration_ms=_elapsed_ms(started))
+                raise AgentError("timeout", self._redact(message)) from exc
+            except httpx.HTTPError as exc:
+                message = f"model call failed ({url}): {exc}"
+                record_error("http", message, duration_ms=_elapsed_ms(started))
+                raise AgentError("http", self._redact(message)) from exc
+            if response.status_code >= 500 and attempt < _HTTP_MAX_RETRIES:
+                # A 5xx is a server-side glitch, not a configuration problem:
+                # retry a bounded number of times with a short backoff.  The
+                # intermediate attempts are not traced; the final outcome is
+                # recorded below.
+                time.sleep(_HTTP_RETRY_BACKOFF_SECONDS[attempt])
+                attempt += 1
+                continue
+            break
 
         duration_ms = _elapsed_ms(started)
         raw_text = response.text
@@ -978,6 +992,12 @@ _TOO_DEEP_NOTE = "[omitted: redaction depth exceeded]"
 # How many repair responses one agent may deliver: every malformed tool call
 # gets one, and the agent aborts once the cap is reached.
 _MAX_REPAIRS = 3
+
+# Bounded retries for transient provider failures: a 5xx is a server-side
+# glitch, not a configuration problem, so the call is retried a few times
+# with a short backoff.  4xx and auth errors fail fast.
+_HTTP_MAX_RETRIES = 2
+_HTTP_RETRY_BACKOFF_SECONDS = (2.0, 4.0)  # one per retry; keep in step
 
 
 __all__ = [

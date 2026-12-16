@@ -876,6 +876,7 @@ def test_fix_auth_error_aborts_with_exit_2(tmp_path: Path, capsys, monkeypatch) 
 
 def test_fix_500_response_never_leaks_key_to_output(tmp_path: Path, capsys, monkeypatch) -> None:
     monkeypatch.setenv("KHOREK_TEST_AUTH_KEY", "sk-secret")
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
     project = make_project(
         tmp_path / "project",
         files={"src/a.py": "# correct\nvalue = 1\n"},

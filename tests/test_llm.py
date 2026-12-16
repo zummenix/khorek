@@ -376,7 +376,9 @@ def test_text_final_agent_can_answer_without_tools() -> None:
     assert fake.chat_calls == 1
 
 
-def test_http_error_is_structured() -> None:
+def test_http_error_is_structured(monkeypatch) -> None:
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/models"):
             return httpx.Response(200, json={"data": []})
@@ -395,6 +397,89 @@ def test_http_error_is_structured() -> None:
         )
     assert exc_info.value.code == "http"
     assert "500" in str(exc_info.value)
+
+
+def test_server_error_is_retried_then_succeeds(monkeypatch) -> None:
+    """A transient 5xx must not lose the call: retry, then succeed."""
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+    attempts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(500, text="glitch")
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-fake",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "fake-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "report",
+                                        "arguments": '{"value": "ok"}',
+                                    },
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+            },
+        )
+
+    client = LLMClient(_config(), transport=httpx.MockTransport(handler))
+    result = _run(client)
+    assert isinstance(result.data, Report)
+    assert result.data.value == "ok"
+    assert attempts == 2
+
+
+def test_persistent_server_error_still_raises(monkeypatch) -> None:
+    """The retry is bounded: a persistent 5xx fails after one attempt plus retries."""
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+    attempts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(500, text="glitch")
+
+    client = LLMClient(_config(), transport=httpx.MockTransport(handler))
+    with pytest.raises(AgentError) as exc_info:
+        _run(client)
+    assert exc_info.value.code == "http"
+    assert "500" in str(exc_info.value)
+    # One attempt plus two retries: the bound keeps the cost small.
+    assert attempts == 3
+
+
+def test_client_error_is_not_retried(monkeypatch) -> None:
+    """4xx errors are configuration problems, not transients: fail fast."""
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+    attempts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(404, text="no such model")
+
+    client = LLMClient(_config(), transport=httpx.MockTransport(handler))
+    with pytest.raises(AgentError) as exc_info:
+        _run(client)
+    assert exc_info.value.code == "http"
+    assert attempts == 1
 
 
 def test_timeout_is_structured() -> None:
@@ -791,6 +876,7 @@ def test_chat_auth_failure_aborts_with_auth_error(monkeypatch, status: int) -> N
 
 def test_500_response_body_is_redacted_in_error_and_trace(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("KHOREK_TEST_LLM_KEY", "sk-test-secret")
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
 
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(500, text='{"error": "boom: sk-test-secret"}')
@@ -827,6 +913,7 @@ def test_500_response_body_is_redacted_in_error_and_trace(tmp_path: Path, monkey
 def test_key_straddling_the_truncation_boundary_is_fully_redacted(monkeypatch) -> None:
     """Redaction must run before truncation, not after."""
     monkeypatch.setenv("KHOREK_TEST_LLM_KEY", "sk-test-secret")
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
     # The key straddles the 500-char display cap: a truncate-then-redact order
     # would leave a partial key in the error message.
     body = "x" * 490 + "sk-test-secret" + "y" * 20
@@ -1147,6 +1234,7 @@ def test_json_escaped_key_is_redacted_from_error_body(monkeypatch) -> None:
     """A key carried in JSON-escaped form in an error body is still redacted."""
     key = 'sk-"quoted"-secret'
     monkeypatch.setenv("KHOREK_TEST_LLM_KEY", key)
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
     body = json.dumps({"error": f"reflected: {key}"})
 
     def handler(_request: httpx.Request) -> httpx.Response:
