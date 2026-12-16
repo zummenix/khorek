@@ -7,14 +7,16 @@ files are dropped; results are sorted, deduplicated, relative to *root*.
 Symlinks may not escape the project root and directory walks are cycle-safe.
 
 The module also exports write-safety helpers (:func:`resolve_for_write`,
-:func:`resolve_within_root`) and file reading helpers (:func:`sha256_file`,
-:func:`read_text_file`, :func:`is_binary`).
+:func:`resolve_within_root`), file reading helpers (:func:`sha256_file`,
+:func:`read_text_file`, :func:`is_binary`), and the :func:`project_layout`
+orientation block embedded in agent prompts.
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
+import stat
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -186,6 +188,56 @@ def read_text_file(path: Path) -> str:
     return path.read_bytes().decode("utf-8", errors="replace")
 
 
+def project_layout(root: Path) -> str:
+    """Return the top-level layout block embedded in agent prompts.
+
+    Lists the entries of *root* sorted, with directories marked by a
+    trailing ``/`` and the fixed tool directories skipped like everywhere
+    else.  Deterministic and LLM-free; an unreadable or entry-less root
+    yields an empty string.
+
+    Entry types are decided with :meth:`os.DirEntry.stat`, which propagates
+    errors: an entry that vanishes between :func:`os.scandir` and the stat
+    is skipped.  ``os.DirEntry.is_dir()`` would hide that race instead —
+    it swallows the ``FileNotFoundError`` and returns ``False``, which
+    also makes a vanished entry look like a plain file.  A symlink whose
+    target is gone, or an entry that cannot be statted for any other
+    reason (e.g. a symlink loop), is still listed, without the marker.
+    """
+    try:
+        entries = sorted(os.scandir(root), key=lambda entry: entry.name)
+    except OSError:
+        return ""
+    lines: list[str] = []
+    for entry in entries:
+        if entry.name in DEFAULT_IGNORED_DIRS:
+            continue
+        try:
+            st = entry.stat()
+        except FileNotFoundError:
+            try:
+                is_link = entry.is_symlink()
+            except OSError:
+                is_link = False
+            if is_link:
+                # stat() follows symlinks, so a broken link raises the
+                # same FileNotFoundError as a vanished entry; is_symlink()
+                # reads the cached dirent type and tells them apart.  Keep
+                # the link in the layout, but without a marker.
+                lines.append(f"- {entry.name}")
+            # Otherwise the entry vanished between scandir and stat: skip.
+            continue
+        except OSError:
+            # Present but unstatable (e.g. a symlink loop): list it without
+            # asserting a type rather than aborting the listing.
+            lines.append(f"- {entry.name}")
+            continue
+        lines.append(f"- {entry.name}{'/' if stat.S_ISDIR(st.st_mode) else ''}")
+    if not lines:
+        return ""
+    return "Project layout:\n" + "\n".join(lines)
+
+
 @dataclass(frozen=True)
 class _IgnoreRules:
     """Combined root .gitignore and extra ignore patterns."""
@@ -249,10 +301,10 @@ def _walk_dir(
 ) -> Iterator[tuple[Path, str]]:
     """Yield ``(absolute_path, relative_posix)`` for files under *directory*."""
     try:
-        stat = directory.stat()
+        dir_stat = directory.stat()
     except OSError:
         return
-    key = (stat.st_dev, stat.st_ino)
+    key = (dir_stat.st_dev, dir_stat.st_ino)
     if key in visited:
         return
     visited.add(key)
@@ -337,6 +389,7 @@ __all__ = [
     "PathEscapeError",
     "enumerate_files",
     "is_binary",
+    "project_layout",
     "read_text_file",
     "resolve_for_write",
     "resolve_within_root",

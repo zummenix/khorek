@@ -20,6 +20,7 @@ from khorek.agents.schema import terminal_tool
 from khorek.agents.tools import read_only_tools
 from khorek.config import DefaultsConfig, ReviewerAgentConfig
 from khorek.db import Issue
+from khorek.files import project_layout
 from khorek.llm import LLMClient, Tool
 from khorek.prompts import default_prompt
 
@@ -56,6 +57,7 @@ class ReviewerAgent:
     ) -> None:
         self._client = client
         self._config = config
+        self._layout = project_layout(project_root)
         self._system_prompt = default_prompt("reviewer")
         self._tools = [
             *read_only_tools(project_root, defaults.max_file_bytes, defaults.max_tool_output_bytes),
@@ -66,7 +68,7 @@ class ReviewerAgent:
         """Run one Reviewer round and return its verdict."""
         data = self._client.run_agent(
             system_prompt=self._system_prompt,
-            user_prompt=_user_prompt(issue, diff, verify_status),
+            user_prompt=_user_prompt(issue, diff, verify_status, self._layout),
             tools=self._tools,
             max_tool_calls=self._config.max_tool_calls,
             force_tool_call=True,
@@ -96,11 +98,13 @@ def report_review_tool() -> Tool:
     )
 
 
-def _user_prompt(issue: Issue, diff: str, verify_status: list[str]) -> str:
+def _user_prompt(issue: Issue, diff: str, verify_status: list[str], layout: str) -> str:
     verify_lines = "\n".join(f"- {cmd} : passed" for cmd in verify_status)
     return (
         f"Issue #{issue.id} (aspect: {issue.aspect_id}, severity: {issue.severity})\n"
         f"File: {issue.path}\n"
+        "\n"
+        f"{layout}\n"
         "\n"
         "Issue description:\n"
         f"{issue.description.strip()}\n"

@@ -26,6 +26,7 @@ from khorek.content import format_content_lines, format_file_lines, line_count
 from khorek.db import Issue
 from khorek.files import (
     PathEscapeError,
+    project_layout,
     read_text_file,
     resolve_for_write,
     resolve_within_root,
@@ -69,6 +70,7 @@ class FixerAgent:
         self._client = client
         self._config = config
         self._snapshotter = snapshotter
+        self._layout = project_layout(project_root)
         self._system_prompt = default_prompt("fixer")
         self._tools = [
             read_file_tool(project_root, defaults.max_file_bytes, defaults.max_tool_output_bytes),
@@ -89,7 +91,9 @@ class FixerAgent:
         """Run one Fixer round and return its reported outcome."""
         data = self._client.run_agent(
             system_prompt=self._system_prompt,
-            user_prompt=_build_user_prompt(issue, path, content, previous_failure, previous_source),
+            user_prompt=_build_user_prompt(
+                issue, path, content, self._layout, previous_failure, previous_source
+            ),
             tools=self._tools,
             max_tool_calls=self._config.max_tool_calls,
             force_tool_call=True,
@@ -268,7 +272,8 @@ def _build_user_prompt(
     issue: Issue,
     path: str,
     content: str,
-    previous_failure: str | None,
+    layout: str,
+    previous_failure: str | None = None,
     previous_source: str | None = None,
 ) -> str:
     count = line_count(content)
@@ -279,6 +284,8 @@ def _build_user_prompt(
         f"Issue #{issue.id} (aspect: {issue.aspect_id}, severity: {issue.severity})",
         f"File: {path}",
         f"Current line count: {count}",
+        "",
+        layout,
         "",
         "Issue description:",
         issue.description.strip(),

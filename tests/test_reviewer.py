@@ -108,6 +108,8 @@ def test_empty_review_payload_gets_one_repair(tmp_path: Path) -> None:
 
 
 def test_review_prompt_contains_issue_diff_and_verify_status(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/a.py").write_text("value = 2\n", encoding="utf-8")
     fake = FakeModel([review(False, "not minimal")])
     client = _client(fake)
     try:
@@ -124,6 +126,8 @@ def test_review_prompt_contains_issue_diff_and_verify_status(tmp_path: Path) -> 
     assert "- pytest -q : passed" in user_prompt
     assert "- ruff format --check . : passed" in user_prompt
     assert DIFF in user_prompt
+    assert "Project layout:" in user_prompt
+    assert "- src/" in user_prompt
     # The reviewer knows the harness may run [[fixup]] commands after the
     # fixer, so mechanical hunks are not a rejection reason; the rule lives
     # in the system prompt (reviewer.md), not in the per-round user prompt.
