@@ -19,6 +19,8 @@ import time
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any, Literal, TypeVar
 
 import httpx
@@ -730,19 +732,30 @@ class LLMClient:
                     timeout=self.config.call_timeout,
                 )
             except httpx.TimeoutException as exc:
+                if attempt < _HTTP_MAX_RETRIES:
+                    # A timed-out call is transient: retry a bounded number of
+                    # times before surfacing the structured timeout error.
+                    time.sleep(_HTTP_RETRY_BACKOFF_SECONDS[attempt])
+                    attempt += 1
+                    continue
                 message = f"model call timed out: {url}"
                 record_error("timeout", message, duration_ms=_elapsed_ms(started))
                 raise AgentError("timeout", self._redact(message)) from exc
             except httpx.HTTPError as exc:
+                if isinstance(exc, _TRANSIENT_HTTP_ERRORS) and attempt < _HTTP_MAX_RETRIES:
+                    time.sleep(_HTTP_RETRY_BACKOFF_SECONDS[attempt])
+                    attempt += 1
+                    continue
                 message = f"model call failed ({url}): {exc}"
                 record_error("http", message, duration_ms=_elapsed_ms(started))
                 raise AgentError("http", self._redact(message)) from exc
-            if response.status_code >= 500 and attempt < _HTTP_MAX_RETRIES:
-                # A 5xx is a server-side glitch, not a configuration problem:
-                # retry a bounded number of times with a short backoff.  The
-                # intermediate attempts are not traced; the final outcome is
-                # recorded below.
-                time.sleep(_HTTP_RETRY_BACKOFF_SECONDS[attempt])
+            if _is_retryable_status(response.status_code) and attempt < _HTTP_MAX_RETRIES:
+                # A 5xx, 408, or 429 is a server-side or rate-limit glitch,
+                # not a configuration problem: retry a bounded number of times
+                # with a short backoff (or longer when Retry-After asks for
+                # it).  The intermediate attempts are not traced; the final
+                # outcome is recorded below.
+                time.sleep(_retry_delay(attempt, response))
                 attempt += 1
                 continue
             break
@@ -994,10 +1007,49 @@ _TOO_DEEP_NOTE = "[omitted: redaction depth exceeded]"
 _MAX_REPAIRS = 3
 
 # Bounded retries for transient provider failures: a 5xx is a server-side
-# glitch, not a configuration problem, so the call is retried a few times
-# with a short backoff.  4xx and auth errors fail fast.
+# glitch, 408/429 are transient timeouts and rate limits, and timeouts or
+# connection resets are transport hiccups.  All of them are retried a few
+# times with a short backoff; other 4xx and auth errors fail fast.
 _HTTP_MAX_RETRIES = 2
 _HTTP_RETRY_BACKOFF_SECONDS = (2.0, 4.0)  # one per retry; keep in step
+# Never sleep longer than this for a server-supplied Retry-After; a provider
+# asking for hours must not wedge the run.
+_HTTP_RETRY_AFTER_MAX_SECONDS = 60.0
+_RETRYABLE_HTTP_STATUSES = frozenset({408, 429})
+_TRANSIENT_HTTP_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
+
+
+def _is_retryable_status(status: int) -> bool:
+    return status >= 500 or status in _RETRYABLE_HTTP_STATUSES
+
+
+def _retry_after_seconds(value: str | None) -> float | None:
+    """Parse a Retry-After header (delta-seconds or HTTP-date) into seconds."""
+    if not value:
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        seconds = (when - datetime.now(UTC)).total_seconds()
+    return max(0.0, min(seconds, _HTTP_RETRY_AFTER_MAX_SECONDS))
+
+
+def _retry_delay(attempt: int, response: httpx.Response | None) -> float:
+    delay = _HTTP_RETRY_BACKOFF_SECONDS[attempt]
+    if response is not None:
+        retry_after = _retry_after_seconds(response.headers.get("retry-after"))
+        if retry_after is not None:
+            delay = max(delay, retry_after)
+    return delay
 
 
 __all__ = [
