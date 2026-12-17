@@ -1,4 +1,4 @@
-"""Aspect agent: terminal tools and user-prompt contents."""
+"""Aspect agent: user-prompt contents."""
 
 from __future__ import annotations
 
