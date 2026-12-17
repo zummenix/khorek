@@ -651,10 +651,11 @@ CREATE TABLE IF NOT EXISTS meta (
   value TEXT NOT NULL
 );
 
--- One row per explored (aspect, file) pair. Written after every explore.
+-- At most one row per (aspect, file) pair, written when a state is recorded.
 -- The pair's ``sha256`` is the single version token for its open issues: an
 -- issue is stale iff the file no longer matches this row's sha (or the file is
--- missing).  A missing state row counts as fresh (a re-explore, not a prune).
+-- missing).  A missing state row counts as fresh (a dismiss or prune removes
+-- the row while the pair may stay explored).
 -- See the fix workflow for the full rule.
 CREATE TABLE IF NOT EXISTS file_aspect_state (
   aspect_id TEXT NOT NULL,
