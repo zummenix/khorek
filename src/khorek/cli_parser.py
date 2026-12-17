@@ -151,12 +151,12 @@ def _add_workflow_arguments(parser: argparse.ArgumentParser) -> None:
         "--trace",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="record full model-call traces (default: [observe].enabled)",
+        help="record full model-call traces (default: KHOREK_TRACE env, else [observe].enabled)",
     )
     parser.add_argument(
         "--trace-dir",
         default=None,
-        help="directory for run traces (default: [observe].directory, else <db>.traces)",
+        help="directory for run traces (overrides [observe].directory and <db>.traces)",
     )
 
 
@@ -220,9 +220,7 @@ def _build_issues_parser(subparsers: argparse._SubParsersAction) -> None:
     """Build the ``issues`` subcommand group (list is the default).
 
     The bare ``issues`` parser carries the list filters so ``khorek issues
-    --path src/`` works without the explicit ``list`` subcommand.  The project
-    root is ``--project-root`` on every issues command; ``-p``/``--path`` are
-    the path-prefix filter (``list`` and the bare ``issues`` parser).
+    --path src/`` works without the explicit ``list`` subcommand.
     """
     issues = subparsers.add_parser(
         "issues",
