@@ -7,13 +7,6 @@ the captured output tail is handed to the fixer on the next round.
 Commands come from the config (``[[verify]]`` and ``[[fixup]]``) only; the model
 can never choose or alter them.
 
-A timed-out command is terminated as a whole process group: ``shell=True``
-commands do their real work in child processes (the formatter, the test
-runner, ...), and killing only the shell would leave those running — a
-mutating fixup could then overwrite restored files or race the next round.
-The same applies when the run is interrupted with Ctrl-C: the command's
-process group is killed before the interrupt is re-raised.
-
 Output decoding is replacement-tolerant (``errors="replace"``): a command
 whose output carries invalid bytes still produces a normal failure or
 timeout result, never an escaping ``UnicodeDecodeError``.
@@ -32,11 +25,6 @@ from khorek.config import CommandSpec
 from khorek.redact import redact_json_text
 
 FAILURE_OUTPUT_TAIL_CHARS = 4000
-# Bound on the post-kill wait for a timed-out command's process group to
-# finish.  SIGKILL has landed by then, so the wait is only for the pipes to
-# reach EOF (every writer exited) and the child to be reaped; a writer that
-# escaped the group or is stuck in uninterruptible I/O must not hang the run.
-_TERMINATE_WAIT_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -85,12 +73,6 @@ def run_commands(
     the tail is taken, so a command that echoes the key cannot leak it into
     the fixer prompt, the console, or the issue's saved error.
     ``api_key_env=None`` (no key configured) changes nothing.
-
-    A timed-out command's whole process group is terminated and waited for
-    before the timeout failure is returned, so no child process outlives the
-    run (see :func:`_terminate_process_group`).  The same cleanup runs when
-    the command is interrupted with Ctrl-C, before ``KeyboardInterrupt`` is
-    re-raised.
 
     Output is decoded with replacement (``errors="replace"``): invalid bytes
     never raise, so a command with undecodable output still produces a normal
@@ -157,6 +139,13 @@ def run_commands(
                 ),
             )
     return VerifyResult(passed=True)
+
+
+# Bound on the post-kill wait for a timed-out command's process group to
+# finish.  SIGKILL has landed by then, so the wait is only for the pipes to
+# reach EOF (every writer exited) and the child to be reaped; a writer that
+# escaped the group or is stuck in uninterruptible I/O must not hang the run.
+_TERMINATE_WAIT_SECONDS = 5.0
 
 
 def _terminate_process_group(process: subprocess.Popen[str]) -> None:
