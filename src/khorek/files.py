@@ -7,9 +7,10 @@ files are dropped; results are sorted, deduplicated, relative to *root*.
 Symlinks may not escape the project root and directory walks are cycle-safe.
 
 The module also exports write-safety helpers (:func:`resolve_for_write`,
-:func:`resolve_within_root`), file reading helpers (:func:`sha256_file`,
-:func:`read_text_file`, :func:`is_binary`), and the :func:`project_layout`
-orientation block embedded in agent prompts.
+:func:`resolve_within_root`), the :func:`walk_files` listing primitive, file
+reading helpers (:func:`sha256_file`, :func:`read_text_file`), the
+:func:`is_binary` file-type probe, and the :func:`project_layout` orientation
+block embedded in agent prompts.
 """
 
 from __future__ import annotations
@@ -197,12 +198,10 @@ def project_layout(root: Path) -> str:
     yields an empty string.
 
     Entry types are decided with :meth:`os.DirEntry.stat`, which propagates
-    errors: an entry that vanishes between :func:`os.scandir` and the stat
-    is skipped.  ``os.DirEntry.is_dir()`` would hide that race instead —
-    it swallows the ``FileNotFoundError`` and returns ``False``, which
-    also makes a vanished entry look like a plain file.  A symlink whose
-    target is gone, or an entry that cannot be statted for any other
-    reason (e.g. a symlink loop), is still listed, without the marker.
+    errors: ``os.DirEntry.is_dir()`` would hide the scandir/stat race
+    instead — it swallows the ``FileNotFoundError`` and returns ``False``,
+    making a vanished entry look like a plain file.  How each stat failure
+    is handled is described at the ``except`` handlers below.
     """
     try:
         entries = sorted(os.scandir(root), key=lambda entry: entry.name)
@@ -222,8 +221,10 @@ def project_layout(root: Path) -> str:
             if is_link:
                 # stat() follows symlinks, so a broken link raises the
                 # same FileNotFoundError as a vanished entry; is_symlink()
-                # reads the cached dirent type and tells them apart.  Keep
-                # the link in the layout, but without a marker.
+                # tells them apart — it uses the cached dirent type when
+                # that type is already a symlink, and otherwise re-checks
+                # with a fresh lstat().  Keep the link in the layout, but
+                # without a marker.
                 lines.append(f"- {entry.name}")
             # Otherwise the entry vanished between scandir and stat: skip.
             continue

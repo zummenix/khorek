@@ -83,7 +83,7 @@ def acquire(db_path: Path) -> Generator[RunLock, None, None]:
     """Take a non-blocking exclusive lock on ``<db>.lock``.
 
     Raises :class:`LockHeld` if another process holds it, or :class:`LockError`
-    if the lock file cannot be created.
+    if the lock file cannot be created, locked, or written.
     """
     path = lock_path_for(db_path)
     try:

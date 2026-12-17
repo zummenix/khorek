@@ -93,7 +93,9 @@ def test_confirm_prompt_shows_endpoint_and_warns_on_plaintext(capsys) -> None:
     out = capsys.readouterr().out
     assert "http://api.example.com/v1" in out
     assert "plaintext" in out
-    assert "(none" in out  # the unset api_key_env is shown by name
+    assert (
+        "(none" in out
+    )  # an unset api_key_env shows the "(none — no API key will be sent)" sentinel
 
 
 def test_confirm_prompt_never_shows_the_key_value(capsys, monkeypatch) -> None:

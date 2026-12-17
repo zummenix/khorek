@@ -1,7 +1,8 @@
 """Shared run context passed to workflows.
 
-Both workflows build on the same seam: a resolved project root, validated config,
-open database, configured LLM client, and reporter.
+All workflows (explore, fix, explore-and-fix, revalidation) build on the same
+seam: a resolved project root, validated config, open database, configured LLM
+client, reporter, and optional trace recorder.
 """
 
 from __future__ import annotations

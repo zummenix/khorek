@@ -109,7 +109,12 @@ def start_viewer(
 
 
 def stop_viewer(root: Path, *, wait: float = 5.0) -> ServerInfo | None:
-    """Stop the viewer serving *root*; returns its info, or ``None`` if none."""
+    """Stop the viewer serving *root*.
+
+    Returns the stopped viewer's :class:`ServerInfo`, or ``None`` when no
+    viewer is running, the recorded PID cannot be verified as a khorek traces
+    process for this root, or signalling the process fails.
+    """
     root = Path(root).resolve()
     info = read_server_info(root)
     if info is None:
@@ -196,7 +201,6 @@ def make_handler(store: TraceStore) -> type[BaseHTTPRequestHandler]:
 
         def _run_api(self, path: str, query: dict[str, list[str]]) -> None:
             segments = [segment for segment in path.split("/") if segment]
-            # ["api", "runs", "<id>", ...]
             if len(segments) < 3:
                 _error(self, HTTPStatus.NOT_FOUND, "missing run id")
                 return

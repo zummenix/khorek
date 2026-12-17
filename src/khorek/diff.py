@@ -21,7 +21,6 @@ from khorek.snapshots import Snapshotter
 def format_file_diff(original: str, current: str, path: str, *, context: int = 3) -> str:
     """Return the unified diff of *original* vs *current* for *path*.
 
-    The ``a/`` and ``b/`` prefixes label the old and new sides respectively.
     The diff is ``""`` when the two texts are identical.
     """
     lines = list(
@@ -42,7 +41,9 @@ def format_changes(project_root: Path, snapshotter: Snapshotter) -> str:
     """Return the concatenated unified diff of every changed captured file.
 
     Each changed file contributes one per-file diff (an identical file yields
-    ``""`` and is omitted); the surviving diffs are joined with a blank line.
+    ``""`` and is omitted); the surviving diffs are joined with a single
+    ``"\n"``, which renders as a blank line between them because each diff
+    already ends with a newline.
     Returns ``""`` when nothing changed.
     """
     root_real = Path(os.path.realpath(project_root))

@@ -34,7 +34,6 @@ def test_full_file_with_no_offset_or_limit() -> None:
 
 
 def test_absolute_path_is_reported_as_given() -> None:
-    """Absolute paths are not normalized; they are reported as supplied."""
     absolute = "/some/root/src/a.py"
     result = format_file_lines(relative_file_path=absolute, content="one\ntwo\n")
     assert f"File: {absolute} (Lines 1-2 of 2)" in result
