@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 import traceback
 from pathlib import Path
 from typing import Any
@@ -603,6 +604,67 @@ def test_timeout_is_retried_then_succeeds(monkeypatch) -> None:
     result = _run(client)
     assert result.data.value == "ok"
     assert attempts == 2
+
+
+def test_trace_duration_covers_retries(tmp_path, monkeypatch) -> None:
+    """Success after a retry reports the whole retry sequence, not just the last attempt."""
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+    attempts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            time.sleep(0.05)
+            return httpx.Response(500, text="glitch")
+        return _report_response()
+
+    trace_root = tmp_path / "traces"
+    recorder = TraceRecorder(trace_root)
+    client = LLMClient(_config(), transport=httpx.MockTransport(handler), tracer=recorder)
+    result = _run(client)
+    recorder.close()
+
+    assert result.data.value == "ok"
+    assert attempts == 2
+    call = next(
+        event
+        for event in TraceStore(trace_root).events(recorder.run_id)
+        if event["kind"] == "model_call"
+    )
+    # The failed attempt's 50 ms is inside the recorded duration; a clock
+    # reset per attempt would report only the successful one.
+    assert call["duration_ms"] >= 40
+
+
+def test_trace_timeout_duration_covers_retries(tmp_path, monkeypatch) -> None:
+    """A final timeout error reports the elapsed time of every attempt."""
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+    attempts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        time.sleep(0.02)
+        raise httpx.ReadTimeout("too slow")
+
+    trace_root = tmp_path / "traces"
+    recorder = TraceRecorder(trace_root)
+    client = LLMClient(_config(), transport=httpx.MockTransport(handler), tracer=recorder)
+    with pytest.raises(AgentError) as exc_info:
+        _run(client)
+    recorder.close()
+
+    assert exc_info.value.code == "timeout"
+    assert attempts == 3
+    call = next(
+        event
+        for event in TraceStore(trace_root).events(recorder.run_id)
+        if event["kind"] == "model_call"
+    )
+    assert call["error"]["code"] == "timeout"
+    # Three attempts each burning 20 ms: the recorded duration must span them.
+    assert call["duration_ms"] >= 40
 
 
 @pytest.mark.parametrize(

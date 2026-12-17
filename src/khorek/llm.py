@@ -722,8 +722,11 @@ class LLMClient:
 
         url = f"{self._base_url}/chat/completions"
         attempt = 0
+        # One clock for the whole retry sequence: the traced duration must
+        # cover every attempt and the backoff sleeps between them, not just
+        # the final one.
+        started = time.monotonic()
         while True:
-            started = time.monotonic()
             try:
                 response = self._client.post(
                     url,
@@ -754,7 +757,7 @@ class LLMClient:
                 # not a configuration problem: retry a bounded number of times
                 # with a short backoff (or longer when Retry-After asks for
                 # it).  The intermediate attempts are not traced; the final
-                # outcome is recorded below.
+                # outcome is recorded below with the total elapsed time.
                 time.sleep(_retry_delay(attempt, response))
                 attempt += 1
                 continue
