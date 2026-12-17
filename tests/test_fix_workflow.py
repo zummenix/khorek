@@ -1105,10 +1105,10 @@ def test_rejected_counter_accumulates_across_issues(tmp_path: Path, capsys) -> N
 # After a successful fix advances a file's version, the pair's remaining open
 # issues (every aspect that still has one on the path) are re-judged against the
 # post-fix contents by a read-only LLM step, and the verdicts are applied in
-# place: `valid` refreshes the lines, `gone` (with a reason) closes the issue,
-# and `uncertain` / a missing verdict / an unknown id / out-of-range lines leave
-# the row untouched (silence is never loss).  Revalidation is eager,
-# cross-aspect, and free of the `--limit` attempt budget.
+# place: `valid` refreshes the lines (clamping out-of-range ones to the file),
+# `gone` (with a reason) closes the issue, and `uncertain` / a missing verdict /
+# an unknown id leave the row untouched (silence is never loss).  Revalidation
+# is eager, cross-aspect, and free of the `--limit` attempt budget.
 
 
 def test_revalidation_refreshes_a_sibling_issue_in_place(tmp_path: Path, capsys) -> None:

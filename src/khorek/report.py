@@ -36,8 +36,10 @@ class FixStats:
 
     ``revalidated`` counts sibling issue rows refreshed by a post-fix
     revalidation (a ``valid`` verdict that moved or re-described the row);
-    ``resolved`` counts sibling rows a ``gone`` verdict closed.  Neither counts
-    against the ``--limit`` attempt budget: the limit counts *attempted* issues.
+    ``resolved`` counts sibling rows a ``gone`` verdict closed.  These two
+    revalidation counters do not count against the ``--limit`` attempt budget:
+    the limit counts only *attempted* issues (other counters, such as
+    ``rejected``, may increment on issues already counted in ``attempted``).
     """
 
     attempted: int = 0
@@ -118,8 +120,8 @@ class Reporter:
         """Print the per-issue problem/fix block after a successful fix.
 
         Each field is stripped first; an empty field omits its label and
-        content, and when all fields are empty nothing is printed (the bare
-        ``fix_finished`` line stands on its own).
+        content, and when all fields are empty nothing additional is printed
+        after the ``fix_finished`` line, which is always shown.
         """
         lines: list[str] = []
         problem = issue.description.strip()
