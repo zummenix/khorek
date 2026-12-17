@@ -7,6 +7,7 @@ from typing import Any
 
 from khorek.agents.tools import count_that_fits, fit_result, read_only_tools, serialized_size
 from khorek.config import DefaultsConfig, ExplorerAgentConfig
+from khorek.files import project_layout
 from khorek.llm import LLMClient, Tool, ToolValidationError
 from khorek.prompts import default_prompt
 
@@ -24,6 +25,7 @@ class ExplorerAgent:
     ) -> None:
         self._client = client
         self._config = config
+        self._layout = project_layout(project_root)
         self._tools = read_only_tools(
             project_root, defaults.max_file_bytes, defaults.max_tool_output_bytes
         )
@@ -35,7 +37,7 @@ class ExplorerAgent:
             raise ToolValidationError("ask_explorer requires a non-empty question")
         result = self._client.run_agent(
             system_prompt=self._system_prompt,
-            user_prompt=question,
+            user_prompt=f"{self._layout}\n\n{question}",
             tools=self._tools,
             max_tool_calls=self._config.max_tool_calls,
             force_tool_call=False,

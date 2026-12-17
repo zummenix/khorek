@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 import traceback
 from pathlib import Path
 from typing import Any
@@ -272,17 +273,63 @@ def test_malformed_arguments_get_one_repair() -> None:
     assert "invalid_arguments" in fake.tool_results()[0]
 
 
-def test_second_malformed_call_aborts() -> None:
+def test_malformed_error_repeated_after_feedback_aborts() -> None:
     fake = FakeModel(
         [
-            tool_message("echo", "{not json"),
-            tool_message("echo", "{still not json"),
+            tool_message("echo", {"text": 1}),
+            tool_message("echo", {"text": 2}),
         ]
     )
     with pytest.raises(AgentError) as exc_info:
         _run(_client(fake))
     assert exc_info.value.code == "schema"
+    assert "repeated malformed tool call" in str(exc_info.value)
     assert fake.chat_calls == 2
+
+
+def test_parallel_malformed_calls_all_get_feedback_and_recover() -> None:
+    parallel = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "echo", "arguments": "{not json"},
+            },
+            {
+                "id": "call_2",
+                "type": "function",
+                "function": {"name": "echo", "arguments": "{still not json"},
+            },
+        ],
+    }
+    fake = FakeModel([parallel, tool_message("report", {"value": "recovered"})])
+    result = _run(_client(fake))
+    assert isinstance(result.data, Report)
+    assert result.data.value == "recovered"
+    # Both siblings got repair feedback in the first turn, so the model sees
+    # what each malformed call did wrong before it retries.
+    feedback = fake.tool_results(1)
+    assert len(feedback) == 2
+    assert all("invalid_arguments" in content for content in feedback)
+
+
+def test_repair_cap_aborts_after_distinct_malformed_calls() -> None:
+    # Four distinct malformed calls: three get feedback, the fourth aborts.
+    fake = FakeModel(
+        [
+            tool_message("echo", "{not json"),  # not valid JSON
+            tool_message("echo", "[1, 2]"),  # valid JSON, not an object
+            tool_message("echo", {"text": 1}),  # handler rejects the shape
+            tool_message("bash", {"command": "ls"}),  # unknown tool
+        ]
+    )
+    with pytest.raises(AgentError) as exc_info:
+        _run(_client(fake))
+    assert exc_info.value.code == "schema"
+    assert "repair cap" in str(exc_info.value)
+    assert fake.chat_calls == 4
 
 
 def test_handler_validation_error_gets_one_repair() -> None:
@@ -330,7 +377,9 @@ def test_text_final_agent_can_answer_without_tools() -> None:
     assert fake.chat_calls == 1
 
 
-def test_http_error_is_structured() -> None:
+def test_http_error_is_structured(monkeypatch) -> None:
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/models"):
             return httpx.Response(200, json={"data": []})
@@ -351,10 +400,322 @@ def test_http_error_is_structured() -> None:
     assert "500" in str(exc_info.value)
 
 
-def test_timeout_is_structured() -> None:
+def test_server_error_is_retried_then_succeeds(monkeypatch) -> None:
+    """A transient 5xx must not lose the call: retry, then succeed."""
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+    attempts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(500, text="glitch")
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-fake",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "fake-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "report",
+                                        "arguments": '{"value": "ok"}',
+                                    },
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+            },
+        )
+
+    client = LLMClient(_config(), transport=httpx.MockTransport(handler))
+    result = _run(client)
+    assert isinstance(result.data, Report)
+    assert result.data.value == "ok"
+    assert attempts == 2
+
+
+def test_persistent_server_error_still_raises(monkeypatch) -> None:
+    """The retry is bounded: a persistent 5xx fails after one attempt plus retries."""
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+    attempts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(500, text="glitch")
+
+    client = LLMClient(_config(), transport=httpx.MockTransport(handler))
+    with pytest.raises(AgentError) as exc_info:
+        _run(client)
+    assert exc_info.value.code == "http"
+    assert "500" in str(exc_info.value)
+    # One attempt plus two retries: the bound keeps the cost small.
+    assert attempts == 3
+
+
+def test_client_error_is_not_retried(monkeypatch) -> None:
+    """4xx errors are configuration problems, not transients: fail fast."""
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+    attempts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(404, text="no such model")
+
+    client = LLMClient(_config(), transport=httpx.MockTransport(handler))
+    with pytest.raises(AgentError) as exc_info:
+        _run(client)
+    assert exc_info.value.code == "http"
+    assert attempts == 1
+
+
+def _report_response() -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-fake",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "fake-model",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "report",
+                                    "arguments": '{"value": "ok"}',
+                                },
+                            }
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+        },
+    )
+
+
+def test_request_timeout_status_is_retried(monkeypatch) -> None:
+    """408 is transient: retry instead of failing as a configuration error."""
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+    attempts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(408, text="request timeout")
+        return _report_response()
+
+    client = LLMClient(_config(), transport=httpx.MockTransport(handler))
+    result = _run(client)
+    assert result.data.value == "ok"
+    assert attempts == 2
+
+
+def test_rate_limit_is_retried_and_honors_retry_after(monkeypatch) -> None:
+    """429 waits at least the server's Retry-After before retrying."""
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.5, 1.0))
+    sleeps: list[float] = []
+    monkeypatch.setattr("khorek.llm.time.sleep", sleeps.append)
+    attempts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(429, headers={"Retry-After": "7"}, text="slow down")
+        return _report_response()
+
+    client = LLMClient(_config(), transport=httpx.MockTransport(handler))
+    result = _run(client)
+    assert result.data.value == "ok"
+    assert attempts == 2
+    assert sleeps == [7.0]
+
+
+def test_rate_limit_retry_after_is_capped(monkeypatch) -> None:
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+    sleeps: list[float] = []
+    monkeypatch.setattr("khorek.llm.time.sleep", sleeps.append)
+    attempts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(429, headers={"Retry-After": "3600"}, text="wait forever")
+        return _report_response()
+
+    client = LLMClient(_config(), transport=httpx.MockTransport(handler))
+    _run(client)
+    assert sleeps == [60.0]
+
+
+def test_persistent_rate_limit_still_raises(monkeypatch) -> None:
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+    attempts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(429, text="slow down")
+
+    client = LLMClient(_config(), transport=httpx.MockTransport(handler))
+    with pytest.raises(AgentError) as exc_info:
+        _run(client)
+    assert exc_info.value.code == "http"
+    assert "429" in str(exc_info.value)
+    assert attempts == 3
+
+
+def test_timeout_is_retried_then_succeeds(monkeypatch) -> None:
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+    attempts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise httpx.ReadTimeout("too slow")
+        return _report_response()
+
+    client = LLMClient(_config(), transport=httpx.MockTransport(handler))
+    result = _run(client)
+    assert result.data.value == "ok"
+    assert attempts == 2
+
+
+def test_trace_duration_covers_retries(tmp_path, monkeypatch) -> None:
+    """Success after a retry reports the whole retry sequence, not just the last attempt."""
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+    attempts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            time.sleep(0.05)
+            return httpx.Response(500, text="glitch")
+        return _report_response()
+
+    trace_root = tmp_path / "traces"
+    recorder = TraceRecorder(trace_root)
+    client = LLMClient(_config(), transport=httpx.MockTransport(handler), tracer=recorder)
+    result = _run(client)
+    recorder.close()
+
+    assert result.data.value == "ok"
+    assert attempts == 2
+    call = next(
+        event
+        for event in TraceStore(trace_root).events(recorder.run_id)
+        if event["kind"] == "model_call"
+    )
+    # The failed attempt's 50 ms is inside the recorded duration; a clock
+    # reset per attempt would report only the successful one.
+    assert call["duration_ms"] >= 40
+
+
+def test_trace_timeout_duration_covers_retries(tmp_path, monkeypatch) -> None:
+    """A final timeout error reports the elapsed time of every attempt."""
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+    attempts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        time.sleep(0.02)
+        raise httpx.ReadTimeout("too slow")
+
+    trace_root = tmp_path / "traces"
+    recorder = TraceRecorder(trace_root)
+    client = LLMClient(_config(), transport=httpx.MockTransport(handler), tracer=recorder)
+    with pytest.raises(AgentError) as exc_info:
+        _run(client)
+    recorder.close()
+
+    assert exc_info.value.code == "timeout"
+    assert attempts == 3
+    call = next(
+        event
+        for event in TraceStore(trace_root).events(recorder.run_id)
+        if event["kind"] == "model_call"
+    )
+    assert call["error"]["code"] == "timeout"
+    # Three attempts each burning 20 ms: the recorded duration must span them.
+    assert call["duration_ms"] >= 40
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ConnectError("connection refused"),
+        httpx.RemoteProtocolError("peer closed connection"),
+    ],
+)
+def test_transient_transport_error_is_retried(monkeypatch, error: httpx.HTTPError) -> None:
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+    attempts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise error
+        return _report_response()
+
+    client = LLMClient(_config(), transport=httpx.MockTransport(handler))
+    result = _run(client)
+    assert result.data.value == "ok"
+    assert attempts == 2
+
+
+def test_non_transient_http_error_is_not_retried(monkeypatch) -> None:
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+    attempts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        raise httpx.UnsupportedProtocol("ftp")
+
+    client = LLMClient(_config(), transport=httpx.MockTransport(handler))
+    with pytest.raises(AgentError) as exc_info:
+        _run(client)
+    assert exc_info.value.code == "http"
+    assert attempts == 1
+
+
+def test_timeout_is_structured(monkeypatch) -> None:
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+    attempts = 0
+
     def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
         if request.url.path.endswith("/models"):
             return httpx.Response(200, json={"data": []})
+        attempts += 1
         raise httpx.ReadTimeout("too slow")
 
     client = LLMClient(_config(), transport=httpx.MockTransport(handler))
@@ -368,6 +729,7 @@ def test_timeout_is_structured() -> None:
             text_is_final=True,
         )
     assert exc_info.value.code == "timeout"
+    assert attempts == 3
 
 
 def test_no_choices_response_records_http_error(tmp_path) -> None:
@@ -745,6 +1107,7 @@ def test_chat_auth_failure_aborts_with_auth_error(monkeypatch, status: int) -> N
 
 def test_500_response_body_is_redacted_in_error_and_trace(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("KHOREK_TEST_LLM_KEY", "sk-test-secret")
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
 
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(500, text='{"error": "boom: sk-test-secret"}')
@@ -781,6 +1144,7 @@ def test_500_response_body_is_redacted_in_error_and_trace(tmp_path: Path, monkey
 def test_key_straddling_the_truncation_boundary_is_fully_redacted(monkeypatch) -> None:
     """Redaction must run before truncation, not after."""
     monkeypatch.setenv("KHOREK_TEST_LLM_KEY", "sk-test-secret")
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
     # The key straddles the 500-char display cap: a truncate-then-redact order
     # would leave a partial key in the error message.
     body = "x" * 490 + "sk-test-secret" + "y" * 20
@@ -1101,6 +1465,7 @@ def test_json_escaped_key_is_redacted_from_error_body(monkeypatch) -> None:
     """A key carried in JSON-escaped form in an error body is still redacted."""
     key = 'sk-"quoted"-secret'
     monkeypatch.setenv("KHOREK_TEST_LLM_KEY", key)
+    monkeypatch.setattr("khorek.llm._HTTP_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
     body = json.dumps({"error": f"reflected: {key}"})
 
     def handler(_request: httpx.Request) -> httpx.Response:

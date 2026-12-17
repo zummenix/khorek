@@ -397,6 +397,20 @@ def test_explorer_handoff_counts_as_separate_agent_run(project) -> None:
     assert row.outcome == "clean"
 
 
+def test_explorer_prompt_carries_the_project_layout(project) -> None:
+    fake = FakeModel(
+        [
+            tool_message("ask_explorer", {"question": "where is value used?"}),
+            text_message("value is used in src/a.py line 2"),
+            report(),
+        ]
+    )
+    assert run_cli(fake, *explore_args(project)) == 0
+    explorer_prompt = fake.chat_requests[1]["messages"][1]["content"]
+    assert "Project layout:" in explorer_prompt
+    assert explorer_prompt.endswith("where is value used?")
+
+
 def test_one_pair_error_does_not_abort_the_run(tmp_path: Path, capsys) -> None:
     project = make_project(
         tmp_path / "project",

@@ -34,5 +34,10 @@ and fix them
   - E2E tests using fixture projects in `tests/fixtures/`
   - Tests verify aspect detection, issue recording, fixer workflow, and verifier loops
   - Real LLM calls are avoided in unit tests; fixtures provide deterministic data
+- **Coverage**: the full suite enforces `fail_under = 80` (via `addopts` and
+  `[tool.coverage.report]`). A partial run (e.g. a single test file) can never
+  reach that threshold and fails — when running a subset, pass `--no-cov`: `uv
+  run pytest -q <file> --no-cov`. Coverage is only meaningful for the full suite
+  (`just test`).
 
 See [`Justfile`](Justfile) for more commands.

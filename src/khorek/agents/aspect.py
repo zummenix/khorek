@@ -14,6 +14,7 @@ from khorek.agents.tools import read_only_tools
 from khorek.config import AspectAgentConfig, AspectConfig, DefaultsConfig
 from khorek.content import format_file_lines, line_count
 from khorek.db import Issue
+from khorek.files import project_layout
 from khorek.llm import LLMClient, Tool
 from khorek.prompts import default_prompt
 
@@ -130,6 +131,7 @@ class AspectAgent:
         self._client = client
         self._config = config
         self._explorer = explorer
+        self._layout = project_layout(project_root)
         self._system_prompt = default_prompt("aspect")
         self._revalidate_prompt = default_prompt("aspect_revalidate")
         self._read_tools = read_only_tools(
@@ -150,9 +152,11 @@ class AspectAgent:
         user_prompt = (
             f"Aspect: {aspect.id}\n"
             f"Task: {aspect.prompt}\n\n"
+            f"{self._layout}\n\n"
             f"{format_file_lines(path, content)}\n\n"
             "Report your findings for this aspect with report_issues. If there is "
-            "nothing to report, call it with an empty list for the `issues` argument."
+            'nothing to report, call report_issues with {"issues": []}. Never add '
+            "a placeholder issue such as 'none found'."
         )
         return self._client.run_agent(
             system_prompt=self._system_prompt,
@@ -186,7 +190,7 @@ class AspectAgent:
             *self._read_tools,
             report_revalidation_tool(),
         ]
-        user_prompt = _revalidate_user_prompt(aspect, path, content, issues)
+        user_prompt = _revalidate_user_prompt(aspect, path, content, issues, self._layout)
         return self._client.run_agent(
             system_prompt=self._revalidate_prompt,
             user_prompt=user_prompt,
@@ -209,8 +213,9 @@ def _revalidate_user_prompt(
     path: str,
     content: str,
     issues: Sequence[Issue],
+    layout: str,
 ) -> str:
-    """Build the revalidation user prompt: task, current file, and open issues."""
+    """Build the revalidation user prompt: task, layout, file, and open issues."""
     count = line_count(content)
     issue_lines = [
         f"#{issue.id}: lines {issue.line_start}-{issue.line_end}: {issue.description.strip()}"
@@ -219,6 +224,7 @@ def _revalidate_user_prompt(
     return (
         f"Aspect: {aspect.id}\n"
         f"Task: {aspect.prompt}\n\n"
+        f"{layout}\n\n"
         f"File: {path}\n"
         f"Current line count: {count}\n\n"
         "Open issues for this aspect and file (labelled by database id):\n"

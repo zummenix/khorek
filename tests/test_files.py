@@ -11,6 +11,7 @@ from khorek.files import (
     PathEscapeError,
     enumerate_files,
     is_binary,
+    project_layout,
     read_text_file,
     resolve_within_root,
     sha256_file,
@@ -67,12 +68,20 @@ def test_root_gitignore_applies(tmp_path: Path) -> None:
 
 
 def test_fixed_tool_directories_skipped(tmp_path: Path) -> None:
-    for directory in (".git", ".venv", "node_modules", "target", ".uv-cache", ".uv-python"):
+    for directory in (".git", ".jj", ".venv", "node_modules", "target", ".uv-cache", ".uv-python"):
         _write(tmp_path, f"{directory}/x.py", "x")
     _write(tmp_path, "src/a.py", "a")
 
     result = enumerate_files(tmp_path, ["."], max_bytes=100)
     assert [path.as_posix() for path in result] == ["src/a.py"]
+
+
+def test_walk_files_skips_fixed_tool_directories(tmp_path: Path) -> None:
+    _write(tmp_path, ".jj/repo/op_links/x", "junk")
+    _write(tmp_path, ".venv/lib/x.py", "x")
+    _write(tmp_path, "src/a.py", "a")
+
+    assert [path.as_posix() for path in walk_files(tmp_path)] == ["src/a.py"]
 
 
 def test_binary_and_oversized_files_skipped(tmp_path: Path) -> None:
@@ -139,6 +148,70 @@ def test_sha_and_text_helpers(tmp_path: Path) -> None:
 def test_binary_helper(tmp_path: Path) -> None:
     path = _write(tmp_path, "blob", b"\x00\x01")
     assert is_binary(path) is True
+
+
+def test_project_layout_lists_sorted_top_level_entries(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    _write(root, "src/pkg/a.py", "a")
+    _write(root, "README.md", "readme")
+    _write(root, ".jj/repo/op_links/x", "junk")
+    _write(root, ".venv/lib/x.py", "x")
+
+    assert project_layout(root) == "Project layout:\n- README.md\n- src/"
+
+
+def test_project_layout_of_an_entry_less_root_is_empty(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    assert project_layout(root) == ""
+
+
+def test_project_layout_skips_entries_that_vanish_mid_listing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A vanished entry is skipped, not listed as a plain file.
+
+    ``os.DirEntry.is_dir()`` swallows ``FileNotFoundError`` and returns
+    ``False``, so ``project_layout`` classifies with ``stat()``, which
+    raises; this fake models that real behaviour.
+    """
+    root = tmp_path / "root"
+    _write(root, "real.txt", "x")
+    real_scandir = os.scandir
+
+    class _Ghost:
+        name = "ghost.txt"
+
+        def stat(self) -> os.stat_result:
+            raise FileNotFoundError(2, "No such file or directory")
+
+        def is_symlink(self) -> bool:
+            return False
+
+    def _scandir_with_ghost(_path: Path):
+        entries = [entry for entry in real_scandir(root) if entry.name != "ghost.txt"]
+        return entries + [_Ghost()]
+
+    monkeypatch.setattr(os, "scandir", _scandir_with_ghost)
+
+    assert project_layout(root) == "Project layout:\n- real.txt"
+
+
+def test_project_layout_keeps_broken_symlink_without_marker(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "real.txt").write_text("x", encoding="utf-8")
+    os.symlink(root / "gone.txt", root / "broken")
+
+    assert project_layout(root) == "Project layout:\n- broken\n- real.txt"
+
+
+def test_project_layout_keeps_symlink_loop_without_marker(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    os.symlink("loop", root / "loop")  # stat() raises ELOOP on a self-loop
+
+    assert project_layout(root) == "Project layout:\n- loop"
 
 
 def test_resolve_within_root(tmp_path: Path) -> None:

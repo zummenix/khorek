@@ -197,6 +197,8 @@ def test_fixer_prompt_has_issue_file_snippet_and_previous_failure(tmp_path: Path
     full = format_file_lines("src/a.py", "one\ntwo\nthree\n")
     assert full in user_prompt
     assert "verification failed: expected TWO" in user_prompt
+    assert "Project layout:" in user_prompt
+    assert "- src/" in user_prompt
 
     tool_names = {definition["function"]["name"] for definition in request["tools"]}
     assert tool_names == FIXER_TOOL_NAMES

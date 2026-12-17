@@ -6,7 +6,8 @@ repeat.  The loop enforces these safety rails:
 * forced tool calls (``tool_choice: "required"``) for structured agents;
 * per-call timeouts and a hard prompt-size budget;
 * repeat-call detection (twice in a row, or a third occurrence overall);
-* one repair attempt for malformed tool arguments;
+* repair feedback for every malformed tool call, aborting on a repeated
+  error or at the repair cap;
 * a nudge (then abort) when a tool-required agent replies with text;
 * tool handlers that return a dict and bound their own output.
 """
@@ -18,6 +19,8 @@ import time
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any, Literal, TypeVar
 
 import httpx
@@ -55,7 +58,7 @@ class ModelUnavailable(Exception):
 
 
 class ToolValidationError(ValueError):
-    """A tool call's arguments were invalid; the model gets one repair."""
+    """A tool call's arguments were invalid; the model gets repair feedback."""
 
 
 class AgentError(Exception):
@@ -73,7 +76,7 @@ class Tool:
 
     ``handler`` is ``None`` for a terminal tool, whose arguments are validated
     against ``terminal_schema`` in :meth:`LLMClient.run_agent`; a non-terminal
-    tool left without a handler triggers one repair request instead.
+    tool left without a handler triggers a repair request instead.
     ``writes_files`` marks a handler that writes into the project, so the
     loop can reject arguments carrying the API key before they land on disk.
     """
@@ -479,16 +482,14 @@ class LLMClient:
         try:
             arguments = _parse_arguments(call.arguments)
         except AgentError as exc:
-            state.repairs = self._repair(
-                messages, call, state.repairs, str(exc), available_tools, agent=agent
-            )
+            self._repair(messages, call, state, str(exc), available_tools, agent=agent)
             return None
 
         if tool is None:
-            state.repairs = self._repair(
+            self._repair(
                 messages,
                 call,
-                state.repairs,
+                state,
                 (
                     f"unknown tool: {call.name!r}; this harness has no shell and no "
                     f"other tools. Available tools: {', '.join(available_tools)}"
@@ -520,10 +521,10 @@ class LLMClient:
             try:
                 data = terminal_schema.model_validate(arguments)
             except ValidationError as exc:
-                state.repairs = self._repair(
+                self._repair(
                     messages,
                     call,
-                    state.repairs,
+                    state,
                     _format_validation(exc),
                     available_tools,
                     agent=agent,
@@ -539,10 +540,10 @@ class LLMClient:
             return _ToolOutcome(data=data)
 
         if tool.handler is None:
-            state.repairs = self._repair(
+            self._repair(
                 messages,
                 call,
-                state.repairs,
+                state,
                 f"tool {call.name} has no handler",
                 available_tools,
                 agent=agent,
@@ -561,9 +562,7 @@ class LLMClient:
             result = tool.handler(arguments)
         except ToolValidationError as exc:
             self._trace_tool_error(tracer, agent, state.requests, call, str(exc), tool_started)
-            state.repairs = self._repair(
-                messages, call, state.repairs, str(exc), available_tools, agent=agent
-            )
+            self._repair(messages, call, state, str(exc), available_tools, agent=agent)
             return None
         except AgentError:
             raise
@@ -622,18 +621,33 @@ class LLMClient:
         self,
         messages: list[dict[str, Any]],
         call: _ToolCall,
-        repairs_so_far: int,
+        state: _AgentState,
         error: str,
         available_tools: list[str],
         *,
         agent: str,
-    ) -> int:
-        repairs = repairs_so_far + 1
-        if repairs > 1:
+    ) -> None:
+        """Deliver repair feedback for one malformed call, or abort the agent.
+
+        Every malformed call gets a response — parallel siblings in one turn
+        included — so the model always sees what it did wrong.  The agent
+        aborts only when it repeats an error it has already been shown (same
+        tool and error in a later turn) or once the repair cap is reached.
+        """
+        key = (call.name, error)
+        shown_at = state.shown_errors.get(key)
+        if shown_at is not None and shown_at < state.requests:
             raise AgentError(
                 "schema",
-                f"second malformed tool call aborted the agent: {call.name}: {error}",
+                f"repeated malformed tool call aborted the agent: {call.name}: {error}",
             )
+        if state.repairs >= _MAX_REPAIRS:
+            raise AgentError(
+                "schema",
+                f"repair cap reached ({_MAX_REPAIRS} malformed tool calls): {call.name}: {error}",
+            )
+        state.repairs += 1
+        state.shown_errors[key] = state.requests
         content = json.dumps(
             {
                 "error": "invalid_arguments",
@@ -652,7 +666,6 @@ class LLMClient:
                 error=self._redact(error),
                 content=self._redact_string(content),
             )
-        return repairs
 
     def _request(
         self,
@@ -708,19 +721,47 @@ class LLMClient:
             )
 
         url = f"{self._base_url}/chat/completions"
+        attempt = 0
+        # One clock for the whole retry sequence: the traced duration must
+        # cover every attempt and the backoff sleeps between them, not just
+        # the final one.
         started = time.monotonic()
-        try:
-            response = self._client.post(
-                url, json=payload, headers=self._headers, timeout=self.config.call_timeout
-            )
-        except httpx.TimeoutException as exc:
-            message = f"model call timed out: {url}"
-            record_error("timeout", message, duration_ms=_elapsed_ms(started))
-            raise AgentError("timeout", self._redact(message)) from exc
-        except httpx.HTTPError as exc:
-            message = f"model call failed ({url}): {exc}"
-            record_error("http", message, duration_ms=_elapsed_ms(started))
-            raise AgentError("http", self._redact(message)) from exc
+        while True:
+            try:
+                response = self._client.post(
+                    url,
+                    json=payload,
+                    headers=self._headers,
+                    timeout=self.config.call_timeout,
+                )
+            except httpx.TimeoutException as exc:
+                if attempt < _HTTP_MAX_RETRIES:
+                    # A timed-out call is transient: retry a bounded number of
+                    # times before surfacing the structured timeout error.
+                    time.sleep(_HTTP_RETRY_BACKOFF_SECONDS[attempt])
+                    attempt += 1
+                    continue
+                message = f"model call timed out: {url}"
+                record_error("timeout", message, duration_ms=_elapsed_ms(started))
+                raise AgentError("timeout", self._redact(message)) from exc
+            except httpx.HTTPError as exc:
+                if isinstance(exc, _TRANSIENT_HTTP_ERRORS) and attempt < _HTTP_MAX_RETRIES:
+                    time.sleep(_HTTP_RETRY_BACKOFF_SECONDS[attempt])
+                    attempt += 1
+                    continue
+                message = f"model call failed ({url}): {exc}"
+                record_error("http", message, duration_ms=_elapsed_ms(started))
+                raise AgentError("http", self._redact(message)) from exc
+            if _is_retryable_status(response.status_code) and attempt < _HTTP_MAX_RETRIES:
+                # A 5xx, 408, or 429 is a server-side or rate-limit glitch,
+                # not a configuration problem: retry a bounded number of times
+                # with a short backoff (or longer when Retry-After asks for
+                # it).  The intermediate attempts are not traced; the final
+                # outcome is recorded below with the total elapsed time.
+                time.sleep(_retry_delay(attempt, response))
+                attempt += 1
+                continue
+            break
 
         duration_ms = _elapsed_ms(started)
         raw_text = response.text
@@ -828,6 +869,10 @@ class _AgentState:
     last_signature: str | None = None
     signature_counts: dict[str, int] = field(default_factory=dict)
     consecutive_text: int = 0
+    # (tool, error) pairs already fed back, mapped to the request count when
+    # the feedback was delivered: a repeat in a later turn aborts, while a
+    # parallel sibling in the same turn still gets its feedback.
+    shown_errors: dict[tuple[str, str], int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -959,6 +1004,55 @@ def _format_validation(exc: ValidationError) -> str:
 # What a trace records when a value was too deeply nested to redact: the
 # diagnostic is omitted, never written raw.
 _TOO_DEEP_NOTE = "[omitted: redaction depth exceeded]"
+
+# How many repair responses one agent may deliver: every malformed tool call
+# gets one, and the agent aborts once the cap is reached.
+_MAX_REPAIRS = 3
+
+# Bounded retries for transient provider failures: a 5xx is a server-side
+# glitch, 408/429 are transient timeouts and rate limits, and timeouts or
+# connection resets are transport hiccups.  All of them are retried a few
+# times with a short backoff; other 4xx and auth errors fail fast.
+_HTTP_MAX_RETRIES = 2
+_HTTP_RETRY_BACKOFF_SECONDS = (2.0, 4.0)  # one per retry; keep in step
+# Never sleep longer than this for a server-supplied Retry-After; a provider
+# asking for hours must not wedge the run.
+_HTTP_RETRY_AFTER_MAX_SECONDS = 60.0
+_RETRYABLE_HTTP_STATUSES = frozenset({408, 429})
+_TRANSIENT_HTTP_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
+
+
+def _is_retryable_status(status: int) -> bool:
+    return status >= 500 or status in _RETRYABLE_HTTP_STATUSES
+
+
+def _retry_after_seconds(value: str | None) -> float | None:
+    """Parse a Retry-After header (delta-seconds or HTTP-date) into seconds."""
+    if not value:
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        seconds = (when - datetime.now(UTC)).total_seconds()
+    return max(0.0, min(seconds, _HTTP_RETRY_AFTER_MAX_SECONDS))
+
+
+def _retry_delay(attempt: int, response: httpx.Response | None) -> float:
+    delay = _HTTP_RETRY_BACKOFF_SECONDS[attempt]
+    if response is not None:
+        retry_after = _retry_after_seconds(response.headers.get("retry-after"))
+        if retry_after is not None:
+            delay = max(delay, retry_after)
+    return delay
 
 
 __all__ = [
