@@ -11,6 +11,7 @@ from khorek.db import Database
 from khorek.files import sha256_file
 from khorek.llm import LLMClient
 from khorek.report import Reporter
+from khorek.trace import TraceStore
 from khorek.workflows.explore import line_count, run_explore, validate_issues
 from tests.conftest import (
     FakeModel,
@@ -65,6 +66,47 @@ def test_clean_first_run_then_skip_on_clean(project, capsys) -> None:
     assert fake.chat_calls == 1
     output = capsys.readouterr().out
     assert "skipped (clean)" in output
+
+
+def test_report_no_issues_alias_ends_review_with_empty_report(project) -> None:
+    # The alias is the direct way to report a clean file: one terminal step
+    # with no repair round, and the pair is recorded as clean.
+    fake = FakeModel([tool_message("report_no_issues", {})])
+    assert run_cli(fake, *explore_args(project)) == 0
+    assert fake.chat_calls == 1
+    row = state(project)
+    assert row is not None
+    assert row.outcome == "clean"
+    assert issues(project) == []
+
+
+def test_empty_report_issues_call_still_produces_empty_report(project) -> None:
+    # The report_issues schema still accepts an empty list, and the loop
+    # accepts that call exactly as before.
+    fake = FakeModel([report()])
+    assert run_cli(fake, *explore_args(project)) == 0
+    assert fake.chat_calls == 1
+    row = state(project)
+    assert row is not None
+    assert row.outcome == "clean"
+
+
+def test_trace_identifies_alias_call_with_empty_report(tmp_path: Path) -> None:
+    project = make_project(tmp_path / "project", observe={"enabled": True})
+    fake = FakeModel([tool_message("report_no_issues", {})])
+    assert run_cli(fake, *explore_args(project)) == 0
+    store = TraceStore(project.trace_root)
+    runs = store.list_runs()
+    assert len(runs) == 1
+    events = store.events(runs[0].id)
+    start = next(event for event in events if event["kind"] == "agent_start")
+    # The run header keeps the primary terminal tool ...
+    assert start["terminal_tool"] == "report_issues"
+    # ... while the tool-call event names the tool the model called and
+    # carries the converted empty report as its result.
+    tool_event = next(event for event in events if event["kind"] == "tool_call")
+    assert tool_event["call"]["name"] == "report_no_issues"
+    assert tool_event["result"] == {"issues": []}
 
 
 def test_skip_on_open_issues_does_not_duplicate(project) -> None:
@@ -271,9 +313,13 @@ def test_no_tool_call_nudge_then_abort(project, capsys) -> None:
     output = capsys.readouterr().out
     assert "error [no_tool_call]" in output
     assert "second answer" in output
+    # The rejection names both terminal tools, so the model knows either
+    # call would have finished the review.
+    assert "`report_issues` or `report_no_issues`" in output
     reminder = fake.chat_requests[1]["messages"][-1]
     assert reminder["role"] == "user"
     assert "REMINDER" in reminder["content"]
+    assert "`report_issues` or `report_no_issues`" in reminder["content"]
 
 
 def test_prompt_budget_abort_writes_nothing(tmp_path: Path, capsys) -> None:

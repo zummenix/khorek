@@ -5,9 +5,15 @@ from __future__ import annotations
 import json
 from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict, Field
+import pytest
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from khorek.agents.aspect import report_issues_tool, report_revalidation_tool
+from khorek.agents.aspect import (
+    NoIssuesArguments,
+    report_issues_tool,
+    report_no_issues_tool,
+    report_revalidation_tool,
+)
 from khorek.agents.fixer import report_fix_result_tool
 from khorek.agents.reviewer import report_review_tool
 from khorek.agents.schema import flat_schema
@@ -68,6 +74,22 @@ def test_flat_schema_inlines_refs_and_preserves_constraints() -> None:
 
 def test_report_issues_parameters_are_ref_free() -> None:
     _assert_tool_parameters_are_flat(report_issues_tool())
+
+
+def test_report_no_issues_parameters_are_ref_free() -> None:
+    _assert_tool_parameters_are_flat(report_no_issues_tool())
+
+
+def test_report_no_issues_schema_has_no_fields_and_forbids_extras() -> None:
+    # The alias model is empty: no required fields, and an argument beyond
+    # the empty object is rejected rather than silently accepted.
+    schema = report_no_issues_tool().parameters
+    assert schema.get("properties", {}) == {}
+    assert schema.get("required", []) == []
+    assert schema["additionalProperties"] is False
+    assert NoIssuesArguments.model_validate({}) == NoIssuesArguments()
+    with pytest.raises(ValidationError):
+        NoIssuesArguments.model_validate({"issues": []})
 
 
 def test_report_issues_schema_requires_all_fields() -> None:

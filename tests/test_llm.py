@@ -1,4 +1,4 @@
-"""LLM client: preflight, tool loop, budgets, repair, nudge, truncation."""
+"""LLM client: preflight, tool loop, budgets, repair, nudge, auth, redaction."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from typing import Any
 
 import httpx
 import pytest
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from khorek.agents.aspect import IssueReport
 from khorek.agents.fixer import FixReport
@@ -21,6 +21,7 @@ from khorek.llm import (
     AgentResult,
     LLMClient,
     ModelUnavailable,
+    TerminalAlias,
     Tool,
     ToolValidationError,
 )
@@ -42,6 +43,12 @@ class DeepReport(BaseModel):
     """A terminal model whose payload can be nested arbitrarily deep."""
 
     payload: dict[str, Any]
+
+
+class EmptyArgs(BaseModel):
+    """An alias argument model: no fields, no extras."""
+
+    model_config = ConfigDict(extra="forbid")
 
 
 def _config() -> LLMConfig:
@@ -94,6 +101,23 @@ def _report_tool() -> Tool:
         parameters=Report.model_json_schema(),
         handler=None,
     )
+
+
+def _report_empty_tool() -> Tool:
+    return Tool(
+        name="report_empty",
+        description="Finish with nothing to report.",
+        parameters=EmptyArgs.model_json_schema(),
+        handler=None,
+    )
+
+
+def _to_report(_arguments: BaseModel) -> Report:
+    return Report(value="clean")
+
+
+def _clean_alias() -> TerminalAlias:
+    return TerminalAlias(schema=EmptyArgs, convert=_to_report)
 
 
 def test_agent_result_data_of_checks_type_and_returns_same_object() -> None:
@@ -1950,3 +1974,105 @@ def test_temperature_sent_when_configured(monkeypatch) -> None:
     )
     _run(client)
     assert fake.chat_requests[0]["temperature"] == 0.7
+
+
+# -- terminal aliases ---------------------------------------
+
+
+def _run_with_alias(client: LLMClient) -> Any:
+    return client.run_agent(
+        system_prompt="system",
+        user_prompt="user",
+        tools=[_echo_tool(), _report_tool(), _report_empty_tool()],
+        max_tool_calls=10,
+        terminal_tool="report",
+        terminal_schema=Report,
+        terminal_aliases={"report_empty": _clean_alias()},
+    )
+
+
+def test_terminal_alias_ends_run_with_converted_result() -> None:
+    fake = FakeModel([tool_message("report_empty", {})])
+    result = _run_with_alias(_client(fake))
+    assert isinstance(result.data, Report)
+    assert result.data.value == "clean"
+    # One terminal step: no repair round, no follow-up request.
+    assert fake.chat_calls == 1
+
+
+def test_terminal_alias_invalid_arguments_get_repair() -> None:
+    # The alias follows the same validation-repair path as the primary tool:
+    # extra arguments fail the schema, and the next turn can still finish.
+    fake = FakeModel(
+        [
+            tool_message("report_empty", {"issues": []}),
+            tool_message("report", {"value": "recovered"}),
+        ]
+    )
+    result = _run_with_alias(_client(fake))
+    assert isinstance(result.data, Report)
+    assert result.data.value == "recovered"
+    assert "invalid_arguments" in fake.tool_results(1)[0]
+
+
+def test_text_reply_reminder_and_error_name_primary_and_alias() -> None:
+    fake = FakeModel([text_message("first text"), text_message("second text")])
+    with pytest.raises(AgentError) as exc_info:
+        _run_with_alias(_client(fake))
+    error = exc_info.value
+    assert error.code == "no_tool_call"
+    assert "`report` or `report_empty`" in str(error)
+    reminder = fake.chat_requests[1]["messages"][-1]
+    assert reminder["role"] == "user"
+    assert "REMINDER" in reminder["content"]
+    assert "`report` or `report_empty`" in reminder["content"]
+
+
+def test_terminal_alias_trace_names_the_called_tool(tmp_path: Path) -> None:
+    fake = FakeModel([tool_message("report_empty", {})])
+    trace_root = tmp_path / "traces"
+    recorder = TraceRecorder(trace_root)
+    client = LLMClient(_config(), transport=fake.transport, tracer=recorder)
+    result = _run_with_alias(client)
+    recorder.close()
+
+    assert isinstance(result.data, Report)
+    events = TraceStore(trace_root).events(recorder.run_id)
+    start = next(event for event in events if event["kind"] == "agent_start")
+    # The run header keeps the primary terminal tool ...
+    assert start["terminal_tool"] == "report"
+    # ... while the tool-call event records the name the model actually
+    # called, with the converted primary result as its payload.
+    tool_event = next(event for event in events if event["kind"] == "tool_call")
+    assert tool_event["call"]["name"] == "report_empty"
+    assert tool_event["result"] == {"value": "clean"}
+
+
+def test_terminal_alias_must_name_a_supplied_tool() -> None:
+    fake = FakeModel([])
+    client = _client(fake)
+    with pytest.raises(ValueError, match="not in tools"):
+        client.run_agent(
+            system_prompt="system",
+            user_prompt="user",
+            tools=[_report_tool()],
+            max_tool_calls=10,
+            terminal_tool="report",
+            terminal_schema=Report,
+            terminal_aliases={"report_empty": _clean_alias()},
+        )
+
+
+def test_terminal_alias_must_differ_from_terminal_tool() -> None:
+    fake = FakeModel([])
+    client = _client(fake)
+    with pytest.raises(ValueError, match="must differ from terminal_tool"):
+        client.run_agent(
+            system_prompt="system",
+            user_prompt="user",
+            tools=[_report_tool()],
+            max_tool_calls=10,
+            terminal_tool="report",
+            terminal_schema=Report,
+            terminal_aliases={"report": _clean_alias()},
+        )

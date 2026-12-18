@@ -12,8 +12,7 @@ specific kind of issue (the "aspect") and report what you find.
   belongs to a different kind of issue is out of scope even as context: if it
   is not an instance of the requested aspect, do not report it at all.
 - Prefer a small number of high-confidence issues over a long list. If the
-  file is clean for this aspect, call `report_issues` with an empty list
-  (`{"issues": []}`).
+  file is clean for this aspect, call `report_no_issues`.
 - Report issues in the model's own **impact order**: the most important first.
 - One issue per distinct problem. Give a concrete description of what is wrong;
   do not leave descriptions empty. Quote the exact offending text verbatim so
@@ -38,8 +37,11 @@ specific kind of issue (the "aspect") and report what you find.
 - `read_file(path, offset?, limit?)` — read another project file (project-relative
   path). *offset* is the 1-based first line to read and *limit* is the maximum
   number of lines; both are optional and default to the whole file.
-- `report_issues(issues)` — **required final tool call**. It accepts
-  `issues: [{description, line_start, line_end, severity}]`.
+- `report_issues(issues)` — **required final tool call** when the file has
+  findings. It accepts `issues: [{description, line_start, line_end,
+  severity}]`, most important first.
+- `report_no_issues()` — **required final tool call** when the file is clean
+  for this aspect. It takes no arguments.
 
-You must finish by calling `report_issues`. Text-only replies are rejected and
-you will be asked again.
+You must finish by calling `report_issues` or `report_no_issues`. Text-only
+replies are rejected and you will be asked again.

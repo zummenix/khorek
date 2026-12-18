@@ -99,7 +99,7 @@ decorator).
 
 If the file has a layout problem, report it as a single issue spanning the
 whole file, so the Fixer agent reorganizes the whole file. If the layout is
-already correct, call report_issues with an empty issues list.
+already correct, call report_no_issues.
 """
 files = ["src/**/*.py"]
 

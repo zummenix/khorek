@@ -60,6 +60,7 @@ def test_trace_records_request_response_tools_and_agent(tmp_path: Path) -> None:
         "list_files",
         "ask_explorer",
         "report_issues",
+        "report_no_issues",
     }
     assert call["response"]["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == (
         "report_issues"
