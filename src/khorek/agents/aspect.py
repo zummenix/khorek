@@ -15,7 +15,7 @@ from khorek.config import AspectAgentConfig, AspectConfig, DefaultsConfig
 from khorek.content import format_file_lines, line_count
 from khorek.db import Issue
 from khorek.files import project_layout
-from khorek.llm import LLMClient, Tool
+from khorek.llm import LLMClient, TerminalAlias, Tool
 from khorek.prompts import default_prompt
 
 Severity = Literal["low", "medium", "high"]
@@ -45,6 +45,14 @@ class IssueReport(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     issues: list[ReportedIssue]
+
+
+class NoIssuesArguments(BaseModel):
+    """Arguments for ``report_no_issues``: the call carries nothing."""
+
+    # extra="forbid" keeps the alias call to an empty object; the loop
+    # converts it to IssueReport(issues=[]).
+    model_config = ConfigDict(extra="forbid")
 
 
 RevalidationStatus = Literal["valid", "gone", "uncertain"]
@@ -95,10 +103,17 @@ def report_issues_tool() -> Tool:
         "report_issues",
         (
             "Report the issues found for this aspect and file, most important "
-            "first. An empty list means the file is clean for this aspect. "
-            "This must be your final call."
+            "first. This must be your final call."
         ),
         IssueReport,
+    )
+
+
+def report_no_issues_tool() -> Tool:
+    return terminal_tool(
+        "report_no_issues",
+        ("Call when this file has no issues for the aspect. This must be your final call."),
+        NoIssuesArguments,
     )
 
 
@@ -149,14 +164,15 @@ class AspectAgent:
                 )
             )
         tools.append(report_issues_tool())
+        tools.append(report_no_issues_tool())
         user_prompt = (
             f"Aspect: {aspect.id}\n"
             f"Task: {aspect.prompt}\n\n"
             f"{self._layout}\n\n"
             f"{format_file_lines(path, content)}\n\n"
-            "Report your findings for this aspect with report_issues. If there is "
-            'nothing to report, call report_issues with {"issues": []}. Never add '
-            "a placeholder issue such as 'none found'."
+            "Report your findings for this aspect with report_issues. If the "
+            "file is clean for this aspect, call report_no_issues. Finish with "
+            "one of these two tools; text-only replies are rejected."
         )
         return self._client.run_agent(
             system_prompt=self._system_prompt,
@@ -167,6 +183,11 @@ class AspectAgent:
             text_is_final=False,
             terminal_tool="report_issues",
             terminal_schema=IssueReport,
+            terminal_aliases={
+                "report_no_issues": TerminalAlias(
+                    schema=NoIssuesArguments, convert=_no_issues_to_report
+                )
+            },
             agent=f"aspect:{aspect.id}:{path}",
             reasoning_effort=self._config.reasoning_effort,
         ).data_of(IssueReport)
@@ -208,6 +229,11 @@ class AspectAgent:
 _VALID_SEVERITIES = frozenset({"low", "medium", "high"})
 
 
+def _no_issues_to_report(_arguments: BaseModel) -> IssueReport:
+    """Convert a validated ``report_no_issues`` call to an empty report."""
+    return IssueReport(issues=[])
+
+
 def _revalidate_user_prompt(
     aspect: AspectConfig,
     path: str,
@@ -241,11 +267,13 @@ def _revalidate_user_prompt(
 __all__ = [
     "AspectAgent",
     "IssueReport",
+    "NoIssuesArguments",
     "ReportedIssue",
     "RevalidationReport",
     "RevalidationStatus",
     "RevalidationVerdict",
     "Severity",
     "report_issues_tool",
+    "report_no_issues_tool",
     "report_revalidation_tool",
 ]

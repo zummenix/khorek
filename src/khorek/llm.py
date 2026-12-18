@@ -9,6 +9,8 @@ repeat.  The loop enforces these safety rails:
 * repair feedback for every malformed tool call, aborting on a repeated
   error or at the repair cap;
 * a nudge (then abort) when a tool-required agent replies with text;
+* terminal aliases: extra argument-shaped entry points that end the loop and
+  convert into the primary terminal result model;
 * tool handlers that return a dict and bound their own output.
 """
 
@@ -17,7 +19,7 @@ from __future__ import annotations
 import json
 import time
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -91,6 +93,19 @@ class Tool:
     parameters: dict[str, Any]
     handler: ToolHandler | None = None
     writes_files: bool = False
+
+
+@dataclass(frozen=True)
+class TerminalAlias:
+    """An alternate entry point that ends the loop like the terminal tool.
+
+    ``schema`` validates the alias tool's arguments; ``convert`` maps the
+    validated arguments onto the primary terminal result model, so callers see
+    one result type.  An alias tool has no handler: the loop never runs one.
+    """
+
+    schema: type[BaseModel]
+    convert: Callable[[BaseModel], BaseModel]
 
 
 @dataclass
@@ -230,6 +245,7 @@ class LLMClient:
         text_is_final: bool = False,
         terminal_tool: str | None = None,
         terminal_schema: type[BaseModel] | None = None,
+        terminal_aliases: Mapping[str, TerminalAlias] | None = None,
         agent: str = "agent",
         reasoning_effort: str | None = None,
     ) -> AgentResult:
@@ -241,6 +257,17 @@ class LLMClient:
             raise ValueError("terminal_tool requires terminal_schema")
         if terminal_tool is not None and terminal_tool not in by_name:
             raise ValueError(f"terminal tool {terminal_tool!r} is not in tools")
+        aliases = dict(terminal_aliases or {})
+        if aliases:
+            if terminal_tool is None or terminal_schema is None:
+                raise ValueError("terminal_aliases requires terminal_tool and terminal_schema")
+            for alias_name in aliases:
+                if alias_name not in by_name:
+                    raise ValueError(f"terminal alias {alias_name!r} is not in tools")
+                if alias_name == terminal_tool:
+                    raise ValueError(
+                        f"terminal alias {alias_name!r} must differ from terminal_tool"
+                    )
 
         tool_definitions = [
             {
@@ -348,6 +375,7 @@ class LLMClient:
                         tracer=tracer,
                         max_tool_calls=max_tool_calls,
                         terminal_tool=terminal_tool,
+                        terminal_aliases=aliases,
                         agent=agent,
                     ):
                         return finish(AgentResult(text=text))
@@ -373,6 +401,7 @@ class LLMClient:
                         available_tools=available_tools,
                         terminal_tool=terminal_tool,
                         terminal_schema=terminal_schema,
+                        terminal_aliases=aliases,
                         max_tool_calls=max_tool_calls,
                         agent=agent,
                     )
@@ -422,6 +451,7 @@ class LLMClient:
         tracer: TraceRecorder | None,
         max_tool_calls: int,
         terminal_tool: str | None,
+        terminal_aliases: Mapping[str, TerminalAlias],
         agent: str,
     ) -> bool:
         """True when a nudge was appended; False when text is the final result."""
@@ -454,7 +484,8 @@ class LLMClient:
             raise AgentError(
                 "no_tool_call",
                 "model replied with text twice instead of calling "
-                f"{terminal_tool or 'a tool'}; last text: {text!r}",
+                f"{_format_terminal_names(terminal_tool, terminal_aliases)}; "
+                f"last text: {text!r}",
                 last_text=text,
             )
         messages.append(
@@ -462,8 +493,8 @@ class LLMClient:
                 "role": "user",
                 "content": (
                     "REMINDER from the khorek harness: you must respond with a "
-                    f"tool call to `{terminal_tool or 'a tool'}`. Do not answer with "
-                    "plain text."
+                    f"tool call to {_format_terminal_names(terminal_tool, terminal_aliases)}. "
+                    "Do not answer with plain text."
                 ),
             }
         )
@@ -480,6 +511,7 @@ class LLMClient:
         available_tools: list[str],
         terminal_tool: str | None,
         terminal_schema: type[BaseModel] | None,
+        terminal_aliases: Mapping[str, TerminalAlias],
         max_tool_calls: int,
         agent: str,
     ) -> tuple[str, int] | _ToolOutcome | None:
@@ -516,10 +548,21 @@ class LLMClient:
                     "write it into the project",
                 )
 
+        # The primary terminal tool and any alias end the loop the same way:
+        # validate against that entry's schema, convert an alias result onto
+        # the primary model, and trace the name the model actually called.
+        call_schema: type[BaseModel] | None = None
+        convert: Callable[[BaseModel], BaseModel] | None = None
         if terminal_tool is not None and call.name == terminal_tool:
             assert terminal_schema is not None
+            call_schema = terminal_schema
+        elif call.name in terminal_aliases:
+            alias = terminal_aliases[call.name]
+            call_schema = alias.schema
+            convert = alias.convert
+        if call_schema is not None:
             try:
-                data = terminal_schema.model_validate(arguments)
+                data = call_schema.model_validate(arguments)
             except ValidationError as exc:
                 self._repair(
                     messages,
@@ -530,6 +573,8 @@ class LLMClient:
                     agent=agent,
                 )
                 return None
+            if convert is not None:
+                data = convert(data)
             if tracer is not None:
                 tracer.tool_call(
                     agent=agent,
@@ -1001,6 +1046,26 @@ def _format_validation(exc: ValidationError) -> str:
     return "; ".join(details)
 
 
+def _format_terminal_names(
+    terminal_tool: str | None,
+    terminal_aliases: Mapping[str, TerminalAlias],
+) -> str:
+    """Render every terminal name (primary first, then aliases) for a message.
+
+    One name renders as a single backticked name; several render as
+    "`a` or `b`" (or "`a`, `b` or `c`" for more), with a plain "a tool"
+    fallback when the agent has no terminal tool at all.
+    """
+    names = [] if terminal_tool is None else [terminal_tool]
+    names.extend(terminal_aliases)
+    if not names:
+        return "a tool"
+    quoted = [f"`{name}`" for name in names]
+    if len(quoted) == 1:
+        return quoted[0]
+    return f"{', '.join(quoted[:-1])} or {quoted[-1]}"
+
+
 # What a trace records when a value was too deeply nested to redact: the
 # diagnostic is omitted, never written raw.
 _TOO_DEEP_NOTE = "[omitted: redaction depth exceeded]"
@@ -1061,6 +1126,7 @@ __all__ = [
     "AgentResult",
     "LLMClient",
     "ModelUnavailable",
+    "TerminalAlias",
     "Tool",
     "ToolValidationError",
 ]
