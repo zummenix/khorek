@@ -40,8 +40,9 @@ class Revalidator:
 
         Reads the post-fix contents and, for every advanced aspect that still has
         open issues, runs one revalidation call and applies its verdicts in
-        place.  A read failure or an LLM error leaves the affected rows untouched
-        and the fix still stands.
+        place.  A read failure or a non-auth LLM error leaves the affected rows
+        untouched and the fix still stands; an auth ``AgentError`` propagates and
+        aborts the whole pass.
         """
         if not advanced:
             return RevalidationResult()
@@ -79,7 +80,10 @@ class Revalidator:
         content: str,
         issues: list[Issue],
     ) -> RevalidationReport | None:
-        """One revalidation call for *aspect*; ``None`` on an LLM error."""
+        """One revalidation call for *aspect*; ``None`` on an LLM error.
+
+        Auth errors (``code == "auth"``) propagate instead of returning ``None``.
+        """
         try:
             return self._aspect_agent.revalidate(
                 aspect=aspect, path=path, content=content, issues=issues

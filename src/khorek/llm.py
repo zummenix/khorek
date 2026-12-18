@@ -54,7 +54,12 @@ M = TypeVar("M", bound=BaseModel)
 
 
 class ModelUnavailable(Exception):
-    """Fatal preamble failure: no model endpoint reachable."""
+    """Fatal preamble failure: no usable model endpoint.
+
+    Raised when the endpoint is unreachable (connection failure or timeout)
+    or reachable but refusing access (HTTP 401/403 from a missing, invalid,
+    or insufficient key); the message says which case applies.
+    """
 
 
 class ToolValidationError(ValueError):
@@ -503,13 +508,8 @@ class LLMClient:
             try:
                 carries_key = self._contains_secret(arguments)
             except RedactionTooDeep:
-                # Too deeply nested to prove clean: fail closed rather than
-                # risk a reflected key landing on disk.
                 carries_key = True
             if carries_key:
-                # The endpoint may be reflecting the key back into tool calls;
-                # a file-writing tool would save it into the checkout, where
-                # the boundary redaction in run_agent can no longer reach it.
                 raise AgentError(
                     "schema",
                     f"tool {call.name} arguments contained the API key; refusing to "

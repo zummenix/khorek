@@ -69,7 +69,7 @@ def staleness(database: Database, project_root: Path) -> dict[int, str]:
 
     Staleness is a property of the (aspect, path) pair: each distinct path is
     hashed at most once and each distinct pair's state row is read at most
-    once.  A missing state row counts as FRESH (a re-explore, not a prune).
+    once.  See the module docstring for the staleness rules.
     """
     hashes: dict[str, str | None] = {}
     state_shas: dict[tuple[str, str], str | None] = {}
@@ -257,12 +257,7 @@ def _current_sha(project_root: Path, issue: Issue) -> str | None:
 
 
 def _classify(database: Database, project_root: Path, issue: Issue) -> str:
-    """Classify one issue as FRESH / CHANGED / MISSING.
-
-    Staleness is a property of the (aspect, path) pair: MISSING when the file
-    is gone, FRESH when its current sha matches the pair's state row (or the
-    row is absent — a re-explore, not a prune), else CHANGED.
-    """
+    """Classify one issue as FRESH / CHANGED / MISSING (see module docstring)."""
     current = _current_sha(project_root, issue)
     if current is None:
         return MISSING
@@ -273,7 +268,7 @@ def _classify(database: Database, project_root: Path, issue: Issue) -> str:
 
 
 def _pad(value: str, width: int) -> str:
-    """Right-pad *value* to a column of *width* plus a >= 2-space gap.
+    """Right-pad *value* to a column of *width* plus a 2-space gap.
 
     *width* is the max field width of the column, so every field's successor
     starts in the same column (dynamic table width, like ``ps``).

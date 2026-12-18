@@ -29,18 +29,12 @@ DEFAULT_MAX_TOKENS = 8192
 DEFAULT_KEEP_TRACES = 30
 DEFAULT_VERIFY_TIMEOUT = 120.0
 
-# Environment overrides for the [llm] section; the environment wins.
 ENV_BASE_URL = "KHOREK_LLM_BASE_URL"
 ENV_MODEL = "KHOREK_LLM_MODEL"
 ENV_TEMPERATURE = "KHOREK_LLM_TEMPERATURE"
 ENV_CALL_TIMEOUT = "KHOREK_LLM_CALL_TIMEOUT"
 ENV_MAX_TOKENS = "KHOREK_LLM_MAX_TOKENS"
 ENV_REASONING_EFFORT = "KHOREK_LLM_REASONING_EFFORT"
-
-_PARSED_OVERRIDES = (
-    (ENV_CALL_TIMEOUT, "call_timeout", float, "a number"),
-    (ENV_MAX_TOKENS, "max_tokens", int, "an integer"),
-)
 
 
 class ConfigError(Exception):
@@ -236,8 +230,9 @@ def load_config(
     """Load, validate, and env-override the project configuration.
 
     ``require_credentials`` adds the fail-fast check that ``api_key_env``
-    names an available variable.  Offline commands (e.g. ``khorek traces``)
-    pass ``False`` so a missing cloud key never hides their own settings.
+    names a variable that is set and whose value can be sent as an HTTP
+    header.  Offline commands (e.g. ``khorek traces``) pass ``False`` so a
+    missing cloud key never hides their own settings.
     """
     path = resolve_config_path(project_root, config_path)
     try:
@@ -260,6 +255,29 @@ def load_config(
         raise ConfigError(_format_validation_error(path, exc)) from exc
 
     return _apply_env_overrides(config, path, require_credentials=require_credentials)
+
+
+def resolve_api_key(config: LLMConfig) -> str | None:
+    """Resolve the API key for a client, or ``None`` when none is configured.
+
+    ``api_key_env`` is the only credential source.  Raises :class:`ConfigError`
+    when it names an unset variable or a value that cannot be sent as an HTTP
+    header.
+    """
+    env_name = config.api_key_env
+    if env_name is None:
+        return None
+    value = os.environ.get(env_name, "").strip()
+    if not value:
+        raise ConfigError(f"[llm] api_key_env names {env_name!r}, but it is not set or is empty")
+    _check_api_key_value(env_name, value)
+    return value
+
+
+_PARSED_OVERRIDES = (
+    (ENV_CALL_TIMEOUT, "call_timeout", float, "a number"),
+    (ENV_MAX_TOKENS, "max_tokens", int, "an integer"),
+)
 
 
 def _env_overrides() -> dict[str, object]:
@@ -349,23 +367,6 @@ def _apply_env_overrides(config: Config, path: Path, *, require_credentials: boo
     if require_credentials:
         _check_api_key_env(llm)
     return config.model_copy(update={"llm": llm})
-
-
-def resolve_api_key(config: LLMConfig) -> str | None:
-    """Resolve the API key for a client, or ``None`` when none is configured.
-
-    ``api_key_env`` is the only credential source.  Raises :class:`ConfigError`
-    when it names an unset variable or a value that cannot be sent as an HTTP
-    header.
-    """
-    env_name = config.api_key_env
-    if env_name is None:
-        return None
-    value = os.environ.get(env_name, "").strip()
-    if not value:
-        raise ConfigError(f"[llm] api_key_env names {env_name!r}, but it is not set or is empty")
-    _check_api_key_value(env_name, value)
-    return value
 
 
 __all__ = [

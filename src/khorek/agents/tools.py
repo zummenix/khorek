@@ -39,7 +39,13 @@ MAX_FILE_LINES = 1000
 
 
 def serialized_size(value: Any) -> int:
-    """UTF-8 size of *value* exactly as the agent loop serializes tool results."""
+    """UTF-8 size of *value* serialized with ``json.dumps(..., ensure_ascii=False)``.
+
+    This measures the result dict the tool returns; the agent loop later merges
+    an extra ``note`` key into it (see ``khorek.llm``) before serializing, so
+    the string the loop actually sends is slightly larger than what this
+    returns.
+    """
     return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
 
 
@@ -265,7 +271,7 @@ def list_files_tool(root: Path, max_tool_output_bytes: int) -> Tool:
 
 
 def read_only_tools(root: Path, max_file_bytes: int, max_tool_output_bytes: int) -> list[Tool]:
-    """The shared read-only tool set used by every agent."""
+    """The shared read-only tool set used by the Aspect, Explorer, and Reviewer agents."""
     return [
         read_file_tool(root, max_file_bytes, max_tool_output_bytes),
         grep_tool(root, max_file_bytes, max_tool_output_bytes),

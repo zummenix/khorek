@@ -425,15 +425,6 @@ class _FixWorkflow:
         through the same runner as verification and stop at the first failure.
         The snapshot baseline is untouched, so a failed fixup still lets the
         final restore revert every mutation the commands made.
-
-        When the commands pass but undo every edit the fixer made, the attempt
-        fails like the pre-fixup no-change guard: verification would see the
-        original bytes, and a reviewer approval (or a fail-open reviewer error)
-        would delete an issue the file never actually changed.
-
-        A command that deletes a captured file fails the attempt the same way:
-        the reviewer diff is built from every changed captured file, and an
-        unreadable one would crash the review node outside the restore path.
         """
         issue = state.current
         snapshotter = state.snapshotter

@@ -49,8 +49,6 @@ def format_content_lines(
 
     excerpt = lines[start - 1 : end]
 
-    # Pad every number to the width of the last one in the window, so the
-    # `` | `` separator lands on the same column on every line.
     numbered = [
         f"{index:>{len(str(end))}} | {line}" for index, line in enumerate(excerpt, start=start)
     ]
